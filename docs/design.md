@@ -65,8 +65,8 @@ def user_can_access(user: UserIdentity, doc: DocumentMeta) -> bool:
 
 ## 3. 模拟语料库设计（16 篇文档与 6 类工程坑位）
 
-16 篇 Markdown 文档均遵循统一 Frontmatter 元数据格式：
-`doc_id`、`title`、`version`、`doc_status`（`active` / `deprecated`）、`effective_date`、`supersedes`（可选）、`acl_tenant`、`visibility`（`tenant_public` / `restricted`）、`acl_groups`、`acl_users`、`acl_deny`。
+16 篇 Markdown 文档均遵循统一 Frontmatter 元数据格式（共 13 个必填字段，详见 [m0-step2-rules.md](file:///Volumes/workplace/企业知识助手/docs/m0-step2-rules.md)）：
+`doc_id`、`title`、`version`、`doc_status`（`active` / `deprecated`）、`policy_id`、`effective_date`、`effective_to`（当前有效版为 `null`，半开区间 `[effective_date, effective_to)`）、`supersedes`（无前版为 `null`）、`acl_tenant`、`visibility`（`tenant_public` / `restricted`）、`acl_groups`、`acl_users`、`acl_deny`。
 
 所有工艺参数均为教学用虚构数据，助手仅提供制度与 SOP 解释，不承担真实产线放行决策。
 

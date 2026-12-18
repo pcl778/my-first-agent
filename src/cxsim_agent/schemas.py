@@ -1,7 +1,7 @@
 from datetime import date
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class UserIdentity(BaseModel, frozen=True, str_min_length=1):
@@ -15,13 +15,24 @@ class DocumentMeta(BaseModel, frozen=True, extra="forbid", str_min_length=1):
     title: str
     version: str
     doc_status: Literal["active", "deprecated"]
+    policy_id: str
     effective_date: date
+    effective_to: date | None = None
     supersedes: str | None = None
     acl_tenant: str
     visibility: Literal["tenant_public", "restricted"] = "restricted"
     acl_groups: tuple[str, ...] = ()
     acl_users: tuple[str, ...] = ()
     acl_deny: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> Self:
+        if self.doc_status == "active":
+            if self.effective_to is not None:
+                raise ValueError("active documents must have no end date")
+        elif self.effective_to is None or self.effective_to <= self.effective_date:
+            raise ValueError("deprecated documents require an end date after the start")
+        return self
 
 
 class DocumentChunk(BaseModel, frozen=True):

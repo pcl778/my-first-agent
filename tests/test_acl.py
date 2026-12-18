@@ -8,6 +8,7 @@ from cxsim_agent.schemas import DocumentChunk, DocumentMeta, UserIdentity
 def document(doc_id="d", **acl):
     return DocumentMeta(
         doc_id=doc_id,
+        policy_id="test",
         title="测试",
         version="v1",
         doc_status="active",
