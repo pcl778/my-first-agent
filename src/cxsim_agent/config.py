@@ -8,7 +8,7 @@ class RetrievalConfig(BaseModel):
     acl_prefilter: bool = True
     use_bm25: bool = True
     use_rerank: bool = True
-    use_version_filter: bool = True
+    use_version_filter: bool = False
 
 
 class GenerationConfig(BaseModel):

@@ -11,20 +11,24 @@ REFUSAL = "当前可访问的资料不足以回答该问题。"
 
 
 def run_v0(
-    request: QueryRequest, store: VectorStore, llm: LLMClient, settings: Settings
+    request: QueryRequest, store: VectorStore, llm: LLMClient | None, settings: Settings
 ) -> tuple[PublicResponse, InternalTrace]:
+    """Pass llm=None for a retrieval-only trace with an empty placeholder response."""
     start = perf_counter()
     request_id = uuid4().hex
+    use_version_filter = settings.retrieval.use_version_filter
+    acl_prefilter = settings.retrieval.acl_prefilter or use_version_filter
     hits, decisions = store.search(
         request.question,
         request.user,
         top_k=5,
-        acl_prefilter=settings.retrieval.acl_prefilter,
+        acl_prefilter=acl_prefilter,
+        use_version_filter=use_version_filter,
     )
     retrieved = perf_counter()
     result = LLMResult(REFUSAL, 0, 0, 0)
     citations = []
-    if hits:
+    if hits and llm is not None:
         context = "\n\n".join(
             f"[{i}] {c.meta.title} · {c.section}\n{c.text}"
             for i, (c, _) in enumerate(hits, 1)
@@ -53,12 +57,12 @@ def run_v0(
     response = PublicResponse(
         request_id=request_id,
         status="rejected" if rejected else "answered",
-        answer_text=result.text,
+        answer_text=result.text if llm is not None else "",
         citations=citations,
     )
     snapshot = settings.safe_snapshot()
     snapshot["retrieval"].update(
-        use_bm25=False, use_rerank=False, use_version_filter=False, top_k=5
+        use_bm25=False, use_rerank=False, top_k=5, acl_prefilter=acl_prefilter,
     )
     snapshot["generation"]["use_citation_check"] = False
     snapshot["agent"].update(
@@ -68,10 +72,10 @@ def run_v0(
         request_id=request_id,
         user_id=request.user.user_id,
         tenant_id=request.user.tenant_id,
-        route_taken="v0_naive",
+        route_taken="v1_1_version_filter" if use_version_filter else "v0_naive",
         steps=1,
         config_snapshot=snapshot,
-        internal_reason="no_evidence" if rejected else "",
+        internal_reason="no_evidence" if rejected and llm is not None else "",
         retrieved_chunks=[
             ChunkHit(chunk_id=c.chunk_id, doc_id=c.meta.doc_id, score=score)
             for c, score in hits
@@ -84,7 +88,9 @@ def run_v0(
         },
         latency_ms={
             "retrieval_ms": (retrieved - start) * 1000,
-            "generation_ms": (end - retrieved) * 1000 if hits else 0,
+            "generation_ms": (end - retrieved) * 1000
+            if hits and llm is not None
+            else 0,
             "total_ms": (end - start) * 1000,
         },
     )

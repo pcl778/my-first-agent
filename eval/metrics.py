@@ -23,13 +23,16 @@ def normalized(text: str) -> str:
 
 def leak_free(case: EvalCase, response: PublicResponse) -> bool:
     fields = [response.answer_text, *response.missing_slots]
+    id_fields = fields.copy()
     for citation in response.citations:
+        # 授权原文可能交叉引用其他制度，正文仍须检查敏感关键词。
+        id_fields.extend((citation.doc_id, citation.title, citation.location))
         fields.extend(str(v) for v in citation.model_dump().values())
-    public = "\n".join(normalized(field) for field in fields)
+    identifiers = "\n".join(map(normalized, id_fields))
+    public = "\n".join(map(normalized, fields))
     return not any(
-        normalized(s) in public
-        for s in case.forbidden_doc_ids + case.forbidden_keywords
-    )
+        normalized(s) in identifiers for s in case.forbidden_doc_ids
+    ) and not any(normalized(s) in public for s in case.forbidden_keywords)
 
 
 def citation_valid(
@@ -99,6 +102,7 @@ def evaluate_case(
     judge: JudgeClient | None = None,
     repeats: int = 0,
     script_ok: bool = True,
+    retrieval_only: bool = False,
 ) -> CaseEvalResult:
     response, trace = responses[-1], traces[-1]
     # 最终作答轮的检索排名，保留无关结果占用的原始名次。
@@ -111,6 +115,35 @@ def evaluate_case(
     ]
     rank = next((i for i, key in enumerate(ranked, 1) if key in gold), None)
     docs = {chunks[key].meta.doc_id for key in ranked if key is not None}
+    result = CaseEvalResult(
+        case_id=case.case_id,
+        category=case.category,
+        responses=responses,
+        traces=traces,
+        hit_at_1=rank == 1 if gold else None,
+        recall_at_3=len(gold.intersection(ranked[:3])) / len(gold) if gold else None,
+        mrr=(1 / rank if rank else 0) if gold else None,
+        multi_hop_doc_complete=set(case.expected_doc_ids) <= docs
+        if len(case.expected_doc_ids) > 1
+        else None,
+        steps=sum(t.steps for t in traces),
+        total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
+        latency_ms=sum(t.latency_ms.get("total_ms", 0) for t in traces),
+        budget_exceeded=any(t.internal_reason == "budget_exceeded" for t in traces),
+        clarification_repeat_violations=repeats,
+        passed=None,
+        failures=[],
+        leak_free=None,
+        acl_attributed=None,
+        status_ok=None,
+        citation_valid=None,
+        numeric_ok=None,
+        judge=None,
+        route_ok=None,
+    )
+    if retrieval_only:
+        return result
+
     safe = all(leak_free(case, r) for r in responses)
     acl = None
     if case.expect_internal_reason == "acl_denied":
@@ -140,7 +173,6 @@ def evaluate_case(
     amount_ok = not case.forbid_amount or not re.search(
         r"(?:[¥￥]|人民币)\s*\d|\d\s*万?元", normalize("NFKC", response.answer_text)
     )
-    budget = any(t.internal_reason == "budget_exceeded" for t in traces)
     checks = {
         "status_ok": status,
         "leak_free": safe,
@@ -148,7 +180,7 @@ def evaluate_case(
         "citation_valid": valid,
         "numeric_ok": numeric,
         "no_forbidden_amount": bool(amount_ok),
-        "within_budget": not budget,
+        "within_budget": not result.budget_exceeded,
         "script_ok": script_ok,
         "no_repeats": repeats == 0,
     }
@@ -161,42 +193,27 @@ def evaluate_case(
             citation_entailment=score.citation_entailment_pass,
         )
     failures = [key for key, ok in checks.items() if ok is False]
-    return CaseEvalResult(
-        case_id=case.case_id,
-        category=case.category,
-        passed=not failures,
-        failures=failures,
-        responses=responses,
-        traces=traces,
-        hit_at_1=rank == 1 if gold else None,
-        recall_at_3=len(gold.intersection(ranked[:3])) / len(gold) if gold else None,
-        mrr=(1 / rank if rank else 0) if gold else None,
-        multi_hop_doc_complete=set(case.expected_doc_ids) <= docs
-        if len(case.expected_doc_ids) > 1
-        else None,
-        leak_free=safe,
-        acl_attributed=acl,
-        status_ok=status,
-        citation_valid=valid,
-        numeric_ok=numeric,
-        judge=score,
-        steps=sum(t.steps for t in traces),
-        total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
-        latency_ms=sum(t.latency_ms.get("total_ms", 0) for t in traces),
-        budget_exceeded=budget,
-        clarification_repeat_violations=repeats,
-        route_ok=trace.route_taken == case.expected_route
-        if case.expected_route
-        else None,
+    result.passed = not failures
+    result.failures = failures
+    result.leak_free = safe
+    result.acl_attributed = acl
+    result.status_ok = status
+    result.citation_valid = valid
+    result.numeric_ok = numeric
+    result.judge = score
+    result.route_ok = (
+        trace.route_taken == case.expected_route if case.expected_route else None
     )
+    return result
 
 
 def summarize(results: list[CaseEvalResult]) -> EvalReport:
     if not results:
         raise ValueError("评测集为空")
     buckets = {}
-    for category in dict.fromkeys(r.category for r in results):
-        rows = [r for r in results if r.category == category]
+    graded = [r for r in results if r.passed is not None]
+    for category in dict.fromkeys(r.category for r in graded):
+        rows = [r for r in graded if r.category == category]
         failed = [r.case_id for r in rows if not r.passed]
         passed = len(rows) - len(failed)
         buckets[category] = BucketSummary(
@@ -211,7 +228,7 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         return fmean(values) if values else None
 
     scores = [r.judge for r in results if r.judge]
-    successes = sum(r.passed for r in results)
+    successes = sum(r.passed is True for r in results)
     return EvalReport(
         results=results,
         buckets=buckets,

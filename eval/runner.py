@@ -52,8 +52,9 @@ def run_case(
     pipeline: PipelineFn,
     chunks: dict[str, DocumentChunk],
     judge: JudgeClient | None = None,
+    retrieval_only: bool = False,
 ) -> CaseEvalResult:
-    scripted = case.turn_mode == "multi_turn_scripted"
+    scripted = not retrieval_only and case.turn_mode == "multi_turn_scripted"
     user = ScriptedUser(case.user_slots)
     thread = uuid4().hex
     question = case.question
@@ -86,18 +87,38 @@ def run_case(
         judge if complete else None,
         user.repeats,
         complete,
+        retrieval_only=retrieval_only,
     )
 
 
-def write_report(
-    report: EvalReport, output_dir: Path, name: str, description: str
-) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
+def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
+    lines = ["| L1 指标 | 值 | 样本数 |", "|---|---:|---:|"]
+    for key in ("hit_at_1", "recall_at_3", "mrr", "multi_hop_doc_complete"):
+        value = getattr(report, key)
+        n = sum(getattr(row, key) is not None for row in report.results)
+        score = f"{value:.6g}" if value is not None else "N/A"
+        lines.append(f"| {key} | {score} | {n} |")
+    lines.extend(
+        [
+            "",
+            "## 逐题 Top-5 召回对照表",
+            "",
+            "| case_id | 金标切片 | Top-5（按排名） |",
+            "|---|---|---|",
+        ]
+    )
+    for case, row in zip(cases, report.results, strict=True):
+        if case.expected_chunk_ids:
+            hits = row.traces[-1].retrieved_chunks[:5]
+            ranked = ", ".join(h.chunk_id for h in hits) or "—"
+            lines.append(
+                f"| {case.case_id} | {', '.join(case.expected_chunk_ids)} | {ranked} |"
+            )
+    return lines
+
+
+def full_lines(report: EvalReport) -> list[str]:
     lines = [
-        f"# {name}",
-        "",
-        description,
-        "",
         "| 分桶 | passed/total | 通过率 | 失败 case_id |",
         "|---|---:|---:|---|",
     ]
@@ -120,6 +141,22 @@ def write_report(
         lines.append(
             f"| {key} | {value:.6g} |" if value is not None else f"| {key} | N/A |"
         )
+    return lines
+
+
+def write_report(
+    report: EvalReport,
+    output_dir: Path,
+    name: str,
+    description: str,
+    retrieval_cases: list[EvalCase] | None = None,
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"# {name}", "", description, ""]
+    if retrieval_cases is None:
+        lines.extend(full_lines(report))
+    else:
+        lines.extend(retrieval_lines(report, retrieval_cases))
     (output_dir / f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (output_dir / f"{name}.jsonl").write_text(
         "".join(row.model_dump_json() + "\n" for row in report.results),
@@ -127,7 +164,7 @@ def write_report(
     )
 
 
-def v0_pipeline(settings: Settings) -> PipelineFn:
+def v0_pipeline(settings: Settings, retrieval_only: bool = False) -> PipelineFn:
     from cxsim_agent.clients import OpenAICompatLLMClient, SiliconFlowEmbeddingClient
     from cxsim_agent.pipelines.v0_naive import run_v0
     from cxsim_agent.retrieval.vector_store import VectorStore
@@ -136,9 +173,8 @@ def v0_pipeline(settings: Settings) -> PipelineFn:
         SiliconFlowEmbeddingClient(settings), settings.siliconflow_model_name
     )
     store.index_corpus(CORPUS)
-    return partial(
-        run_v0, store=store, llm=OpenAICompatLLMClient(settings), settings=settings
-    )
+    llm = None if retrieval_only else OpenAICompatLLMClient(settings)
+    return partial(run_v0, store=store, llm=llm, settings=settings)
 
 
 def main(
@@ -152,7 +188,14 @@ def main(
     )
     parser.add_argument("--split", choices=["dev", "heldout"], default="dev")
     parser.add_argument("--pipeline", choices=["v0"], default="v0")
-    parser.add_argument("--no-acl", action="store_true", help="仅限本地模拟对照实验")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--no-acl", action="store_true", help="仅限本地模拟对照实验")
+    group.add_argument(
+        "--version-filter", action="store_true", help="ACL 后按业务日期筛选版本"
+    )
+    parser.add_argument(
+        "--retrieval-only", action="store_true", help="仅评测检索，仍需 Embedding"
+    )
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
     parser.add_argument("--output-dir", type=Path, default=Path("eval/reports"))
     parser.add_argument("--run-name")
@@ -165,19 +208,34 @@ def main(
         parser.error("run-name 不得包含路径")
     cases = load_cases(args.split)
     chunks = {c.chunk_id: c for c in load_corpus(CORPUS)[1]}
-    if args.no_judge:
+    if args.no_judge or args.retrieval_only:
         judge = None
     elif judge is None:
         judge = LLMJudgeClient(Settings())
     if pipeline is None:
         settings = Settings()
         settings.retrieval.acl_prefilter = not args.no_acl
+        settings.retrieval.use_version_filter = args.version_filter
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
-        pipeline = v0_pipeline(settings)
-    report = summarize([run_case(case, pipeline, chunks, judge) for case in cases])
-    description = f"{args.pipeline} · {args.split} · ACL={not args.no_acl} · Judge={judge is not None}"
-    write_report(report, args.output_dir, name, description)
+        pipeline = v0_pipeline(settings, retrieval_only=args.retrieval_only)
+    report = summarize(
+        [
+            run_case(case, pipeline, chunks, judge, retrieval_only=args.retrieval_only)
+            for case in cases
+        ]
+    )
+    description = (
+        f"{args.pipeline} · {args.split} · ACL={not args.no_acl} · Judge={judge is not None}"
+        f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
+    )
+    write_report(
+        report,
+        args.output_dir,
+        name,
+        description,
+        cases if args.retrieval_only else None,
+    )
     print(args.output_dir / f"{name}.md", args.output_dir / f"{name}.jsonl")
     return report
 

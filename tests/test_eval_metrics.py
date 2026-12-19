@@ -1,14 +1,17 @@
 import json
+from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from cxsim_agent.config import Settings
 from cxsim_agent.ingest import load_corpus
+from cxsim_agent.retrieval.vector_store import VectorStore
 from cxsim_agent.schemas import ChunkHit, Citation, InternalTrace, PublicResponse
 from eval.judge import LLMJudgeClient
-from eval.metrics import evaluate_case, numeric_ok, summarize
+from eval.metrics import evaluate_case, leak_free, numeric_ok, summarize
 from eval.runner import load_cases, main, run_case
 from eval.schemas import CaseEvalResult, ExpectedNumeric, JudgeResult
 
@@ -116,6 +119,31 @@ def test_rejected_citation_leak():
     response.citations = pair(DEV["dev-01"])[0].citations
     response.citations[0].title = "金额８， ６００"
     assert not grade(case, response, trace).leak_free
+
+
+@pytest.mark.parametrize(
+    "field", ["answer_text", "missing_slots", "doc_id", "title", "location", "quote"]
+)
+def test_authorized_cross_reference(field):
+    case = DEV["dev-01"].model_copy(
+        update={
+            "user": DEV["dev-11"].user,
+            "forbidden_doc_ids": ["DOC-RMA-02"],
+            "forbidden_keywords": ["15%"],
+        }
+    )
+    response, _ = pair(case, keys=["DOC-RMA-03#3"])
+    citation = response.citations[0]
+    assert "另见 DOC-RMA-02" in citation.quote and leak_free(case, response)
+    if field == "missing_slots":
+        response.missing_slots = ["DOC-RMA-02"]
+    elif field == "answer_text":
+        response.answer_text = "DOC-RMA-02"
+    elif field == "quote":
+        citation.quote += "１５％"
+    else:
+        setattr(citation, field, "DOC-RMA-02")
+    assert not leak_free(case, response)
 
 
 def test_invalid_counts_must_not_quote_compensation():
@@ -289,6 +317,57 @@ def test_offline_cli_reports(tmp_path, skip):
     assert report.judge_total_tokens == 3 * len(judge.calls)
     assert report.p95_latency_ms == 14 and report.routing_accuracy == 1
     assert report.cost_per_success == 360 / sum(r.passed for r in rows)
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_retrieval_only_reports(tmp_path, monkeypatch, filtered):
+    settings = Settings(
+        _env_file=None,
+        llm_base_url="https://main.invalid",
+        llm_api_key="fake",
+        llm_model_name="main",
+        siliconflow_base_url="https://embed.invalid",
+        siliconflow_api_key="fake",
+        siliconflow_model_name="embed",
+    )
+    monkeypatch.setattr("eval.runner.Settings", lambda: settings)
+    monkeypatch.setattr(
+        "cxsim_agent.retrieval.vector_store.VectorStore",
+        partial(VectorStore, db_dir=tmp_path / "db"),
+    )
+    monkeypatch.setattr(
+        "cxsim_agent.clients.SiliconFlowEmbeddingClient.embed_texts",
+        lambda self, texts: [[1.0, float(i)] for i, _ in enumerate(texts)],
+    )
+    llm, judge = Mock(), Mock()
+    monkeypatch.setattr("cxsim_agent.clients.OpenAICompatLLMClient", llm)
+    monkeypatch.setattr("eval.runner.LLMJudgeClient", judge)
+    args = ["--retrieval-only", "--output-dir", str(tmp_path), "--run-name", "l1"]
+    report = main(args + (["--version-filter"] if filtered else []))
+    assert not llm.mock_calls and not judge.mock_calls
+    md = (tmp_path / "l1.md").read_text(encoding="utf-8")
+    rows = [
+        CaseEvalResult.model_validate_json(line)
+        for line in (tmp_path / "l1.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert rows == report.results and len(rows) == len(DEV)
+    assert "逐题 Top-5 召回对照表" in md and "passed/total" not in md
+    for key in ("hit_at_1", "recall_at_3", "mrr", "multi_hop_doc_complete"):
+        assert key in md and getattr(report, key) is not None
+    for row in rows:
+        (trace,) = row.traces
+        assert trace.route_taken == ("v1_1_version_filter" if filtered else "v0_naive")
+        assert trace.config_snapshot["retrieval"]["use_version_filter"] is filtered
+        assert trace.acl_decisions and trace.latency_ms["retrieval_ms"] >= 0
+        assert row.passed is None and row.judge is None and row.total_tokens == 0
+        assert not row.responses[0].answer_text
+        gold = DEV[row.case_id].expected_chunk_ids
+        if gold:
+            ranked = ", ".join(h.chunk_id for h in trace.retrieved_chunks)
+            assert len(trace.retrieved_chunks) == 5
+            assert f"| {row.case_id} | {', '.join(gold)} | {ranked} |" in md
+        else:
+            assert row.case_id not in md
 
 
 def test_judge_transport_and_gates(monkeypatch):

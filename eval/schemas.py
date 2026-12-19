@@ -77,7 +77,7 @@ class JudgeResult(BaseModel, extra="forbid", strict=True):
 class CaseEvalResult(BaseModel):
     case_id: str
     category: Category
-    passed: bool
+    passed: bool | None
     failures: list[str]
     responses: list[PublicResponse]
     traces: list[InternalTrace]
@@ -85,9 +85,9 @@ class CaseEvalResult(BaseModel):
     recall_at_3: float | None
     mrr: float | None
     multi_hop_doc_complete: bool | None
-    leak_free: bool
+    leak_free: bool | None
     acl_attributed: bool | None
-    status_ok: bool
+    status_ok: bool | None
     citation_valid: bool | None
     numeric_ok: bool | None
     judge: JudgeResult | None
@@ -113,9 +113,9 @@ class EvalReport(BaseModel):
     recall_at_3: float | None
     mrr: float | None
     multi_hop_doc_complete: float | None
-    leak_free_rate: float
+    leak_free_rate: float | None
     acl_attribution_rate: float | None
-    status_accuracy: float
+    status_accuracy: float | None
     citation_validity_rate: float | None
     numeric_accuracy: float | None
     p95_latency_ms: float

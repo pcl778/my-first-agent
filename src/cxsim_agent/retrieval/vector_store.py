@@ -9,6 +9,7 @@ from ..acl import filter_authorized_chunks
 from ..clients import EmbeddingClient
 from ..ingest import load_corpus
 from ..schemas import AclDecision, DocumentChunk, UserIdentity
+from .version_filter import select_effective_docs
 
 
 def _metadata(chunk: DocumentChunk) -> dict:
@@ -96,17 +97,27 @@ class VectorStore:
         user: UserIdentity,
         top_k: int = 5,
         acl_prefilter: bool = True,
+        use_version_filter: bool = False,
     ) -> tuple[list[tuple[DocumentChunk, float]], list[AclDecision]]:
         allowed, decisions = filter_authorized_chunks(self.chunks.values(), user)
         filters = {}
-        if acl_prefilter:
-            ids = sorted({c.meta.doc_id for c in allowed})
-            if not ids:
-                return [], decisions
-            filters["where"] = {"doc_id": {"$in": ids}}
+        candidate_chunk_count = len(self.chunks)
+        if acl_prefilter or use_version_filter:
+            ids = {c.meta.doc_id for c in allowed}
+            if use_version_filter:
+                candidate_docs = [doc for doc in self.docs if doc.doc_id in ids]
+                ids = {
+                    doc.doc_id
+                    for doc in select_effective_docs(candidate_docs, question)
+                }
+            candidate_chunk_count = sum(c.meta.doc_id in ids for c in allowed)
+            filters["where"] = {"doc_id": {"$in": sorted(ids)}}
+        effective_k = min(top_k, candidate_chunk_count)
+        if effective_k <= 0:
+            return [], decisions
         result = self.collection.query(
             query_embeddings=self.embedder.embed_texts([question]),
-            n_results=top_k,
+            n_results=effective_k,
             include=["distances"],
             **filters,
         )
