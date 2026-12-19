@@ -85,6 +85,11 @@ class CaseEvalResult(BaseModel):
     recall_at_3: float | None
     mrr: float | None
     multi_hop_doc_complete: bool | None
+    recall_at_5: float | None = None
+    theoretical_max_recall_at_5: float | None = None
+    missing_chunks: list[str] = Field(default_factory=list)
+    multi_hop_chunk_complete_at_5: bool | None = None
+    gold_chunk_ranks: dict[str, int | None] = Field(default_factory=dict)
     leak_free: bool | None
     acl_attributed: bool | None
     status_ok: bool | None
@@ -113,6 +118,9 @@ class EvalReport(BaseModel):
     recall_at_3: float | None
     mrr: float | None
     multi_hop_doc_complete: float | None
+    chunk_recall_at_5: float | None = None
+    multi_hop_chunk_recall_at_5: float | None = None
+    multi_hop_chunk_completeness_at_5: float | None = None
     leak_free_rate: float | None
     acl_attribution_rate: float | None
     status_accuracy: float | None

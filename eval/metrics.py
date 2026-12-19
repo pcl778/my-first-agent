@@ -94,17 +94,12 @@ def numeric_ok(expected: list[ExpectedNumeric], answer: str) -> bool:
     return True
 
 
-def evaluate_case(
+def retrieval_metrics(
     case: EvalCase,
-    responses: list[PublicResponse],
-    traces: list[InternalTrace],
+    trace: InternalTrace,
     chunks: dict[str, DocumentChunk],
-    judge: JudgeClient | None = None,
-    repeats: int = 0,
-    script_ok: bool = True,
-    retrieval_only: bool = False,
-) -> CaseEvalResult:
-    response, trace = responses[-1], traces[-1]
+    ranks: dict[str, int | None],
+) -> dict:
     # 最终作答轮的检索排名，保留无关结果占用的原始名次。
     gold = set(case.expected_chunk_ids)
     ranked = [
@@ -115,17 +110,42 @@ def evaluate_case(
     ]
     rank = next((i for i, key in enumerate(ranked, 1) if key in gold), None)
     docs = {chunks[key].meta.doc_id for key in ranked if key is not None}
+    top5 = set(ranked[:5])
+    return {
+        "recall_at_5": len(gold & top5) / len(gold) if gold else None,
+        "theoretical_max_recall_at_5": min(5, len(gold)) / len(gold) if gold else None,
+        "missing_chunks": [key for key in case.expected_chunk_ids if key not in top5],
+        "multi_hop_chunk_complete_at_5": gold <= top5
+        if gold and len(case.expected_doc_ids) > 1
+        else None,
+        "gold_chunk_ranks": {key: ranks.get(key) for key in case.expected_chunk_ids},
+        "hit_at_1": rank == 1 if gold else None,
+        "recall_at_3": len(gold.intersection(ranked[:3])) / len(gold) if gold else None,
+        "mrr": (1 / rank if rank else 0) if gold else None,
+        "multi_hop_doc_complete": set(case.expected_doc_ids) <= docs
+        if len(case.expected_doc_ids) > 1
+        else None,
+    }
+
+
+def evaluate_case(
+    case: EvalCase,
+    responses: list[PublicResponse],
+    traces: list[InternalTrace],
+    chunks: dict[str, DocumentChunk],
+    judge: JudgeClient | None = None,
+    repeats: int = 0,
+    script_ok: bool = True,
+    retrieval_only: bool = False,
+    gold_chunk_ranks: dict[str, int | None] | None = None,
+) -> CaseEvalResult:
+    response, trace = responses[-1], traces[-1]
     result = CaseEvalResult(
         case_id=case.case_id,
         category=case.category,
         responses=responses,
         traces=traces,
-        hit_at_1=rank == 1 if gold else None,
-        recall_at_3=len(gold.intersection(ranked[:3])) / len(gold) if gold else None,
-        mrr=(1 / rank if rank else 0) if gold else None,
-        multi_hop_doc_complete=set(case.expected_doc_ids) <= docs
-        if len(case.expected_doc_ids) > 1
-        else None,
+        **retrieval_metrics(case, trace, chunks, gold_chunk_ranks or {}),
         steps=sum(t.steps for t in traces),
         total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
         latency_ms=sum(t.latency_ms.get("total_ms", 0) for t in traces),
@@ -223,8 +243,10 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
             failed_case_ids=failed,
         )
 
-    def avg(field):
-        values = [v for r in results if (v := getattr(r, field)) is not None]
+    multi = [r for r in results if r.multi_hop_chunk_complete_at_5 is not None]
+
+    def avg(field, rows=results):
+        values = [v for r in rows if (v := getattr(r, field)) is not None]
         return fmean(values) if values else None
 
     scores = [r.judge for r in results if r.judge]
@@ -234,6 +256,9 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         buckets=buckets,
         hit_at_1=avg("hit_at_1"),
         recall_at_3=avg("recall_at_3"),
+        chunk_recall_at_5=avg("recall_at_5"),
+        multi_hop_chunk_recall_at_5=avg("recall_at_5", multi),
+        multi_hop_chunk_completeness_at_5=avg("multi_hop_chunk_complete_at_5"),
         mrr=avg("mrr"),
         multi_hop_doc_complete=avg("multi_hop_doc_complete"),
         leak_free_rate=avg("leak_free"),

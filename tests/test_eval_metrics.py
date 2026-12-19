@@ -210,6 +210,75 @@ def test_chunk_ranking():
     assert report.mrr == 0.5 and report.multi_hop_doc_complete == 2 / 3
 
 
+def test_chunk_recall_at_5():
+    case = DEV["dev-07"]
+    gold = case.expected_chunk_ids
+    assert len(gold) == 7
+    response, trace = pair(case, keys=gold[1:6] + [gold[0]])
+    row = evaluate_case(
+        case,
+        [response],
+        [trace],
+        CHUNKS,
+        retrieval_only=True,
+        gold_chunk_ranks={gold[0]: 6, gold[1]: 1},
+    )
+    assert row.theoretical_max_recall_at_5 == row.recall_at_5 == 5 / 7
+    assert row.missing_chunks == [gold[0], gold[6]]
+    assert row.multi_hop_chunk_complete_at_5 is False
+    assert row.gold_chunk_ranks == {**dict.fromkeys(gold), gold[0]: 6, gold[1]: 1}
+    full = grade(DEV["dev-11"], *pair(DEV["dev-11"]))
+    single = grade(DEV["dev-01"], *pair(DEV["dev-01"], keys=[]))
+    empty = grade(DEV["dev-19"], *pair(DEV["dev-19"]))
+    assert full.multi_hop_chunk_complete_at_5 and not full.missing_chunks
+    assert single.multi_hop_chunk_complete_at_5 is None
+    assert empty.recall_at_5 is empty.theoretical_max_recall_at_5 is None
+    assert empty.gold_chunk_ranks == {} and empty.missing_chunks == []
+    report = summarize([row, full, single, empty])
+    assert report.chunk_recall_at_5 == pytest.approx(4 / 7)
+    assert report.multi_hop_chunk_recall_at_5 == pytest.approx(6 / 7)
+    assert report.multi_hop_chunk_completeness_at_5 == 0.5
+
+
+def test_rescore_jsonl(tmp_path, monkeypatch):
+    forbidden = Mock(side_effect=AssertionError("离线重算不应初始化模型或调用管线"))
+    monkeypatch.setattr("eval.runner.Settings", forbidden)
+    monkeypatch.setattr("eval.runner.v0_pipeline", forbidden)
+    source = Path("eval/reports/v1_1_dev_retrieval.jsonl")
+    report = main(
+        [
+            "--rescore-jsonl",
+            str(source),
+            "--output-dir",
+            str(tmp_path),
+            "--run-name",
+            "offline",
+        ],
+        pipeline=forbidden,
+        judge=forbidden,
+    )
+    assert not forbidden.mock_calls
+    assert report.chunk_recall_at_5 == pytest.approx(0.826786)
+    assert report.multi_hop_chunk_recall_at_5 == pytest.approx(0.691964)
+    assert report.multi_hop_chunk_completeness_at_5 == 1 / 8
+    assert (
+        "| chunk_recall_at_5 | 0.826786 | 20 |" in (tmp_path / "offline.md").read_text()
+    )
+    rows = [
+        CaseEvalResult.model_validate_json(line)
+        for line in (tmp_path / "offline.jsonl").read_text().splitlines()
+    ]
+    assert rows == report.results and len(rows) == len(DEV)
+    for row, line in zip(rows, source.read_text().splitlines(), strict=True):
+        old = CaseEvalResult.model_validate_json(line)
+        assert row.traces == old.traces
+        assert row.gold_chunk_ranks == dict.fromkeys(
+            DEV[row.case_id].expected_chunk_ids
+        )
+        for key in ("hit_at_1", "recall_at_3", "mrr", "multi_hop_doc_complete"):
+            assert getattr(row, key) == getattr(old, key)
+
+
 def test_missing_slots_and_budget():
     case = DEV["dev-15"]
     response, trace = pair(case, "已超标24%")
@@ -319,8 +388,15 @@ def test_offline_cli_reports(tmp_path, skip):
     assert report.cost_per_success == 360 / sum(r.passed for r in rows)
 
 
-@pytest.mark.parametrize("filtered", [False, True])
-def test_retrieval_only_reports(tmp_path, monkeypatch, filtered):
+@pytest.mark.parametrize(
+    "filtered,titled,route",
+    [
+        (False, False, "v0_naive"),
+        (True, False, "v1_1_version_filter"),
+        (True, True, "v1_2_title_enrichment"),
+    ],
+)
+def test_retrieval_only_reports(tmp_path, monkeypatch, filtered, titled, route):
     settings = Settings(
         _env_file=None,
         llm_base_url="https://main.invalid",
@@ -335,16 +411,22 @@ def test_retrieval_only_reports(tmp_path, monkeypatch, filtered):
         "cxsim_agent.retrieval.vector_store.VectorStore",
         partial(VectorStore, db_dir=tmp_path / "db"),
     )
+    embed = Mock(
+        side_effect=lambda texts: [[1.0, float(i)] for i, _ in enumerate(texts)]
+    )
     monkeypatch.setattr(
-        "cxsim_agent.clients.SiliconFlowEmbeddingClient.embed_texts",
-        lambda self, texts: [[1.0, float(i)] for i, _ in enumerate(texts)],
+        "cxsim_agent.clients.SiliconFlowEmbeddingClient.embed_texts", embed
     )
     llm, judge = Mock(), Mock()
     monkeypatch.setattr("cxsim_agent.clients.OpenAICompatLLMClient", llm)
     monkeypatch.setattr("eval.runner.LLMJudgeClient", judge)
     args = ["--retrieval-only", "--output-dir", str(tmp_path), "--run-name", "l1"]
+    if titled:
+        args.append("--title-enrichment")
     report = main(args + (["--version-filter"] if filtered else []))
     assert not llm.mock_calls and not judge.mock_calls
+    assert embed.call_count == 1 + len(DEV)
+    assert embed.call_args_list[0].args[0][0].startswith("文档：") is titled
     md = (tmp_path / "l1.md").read_text(encoding="utf-8")
     rows = [
         CaseEvalResult.model_validate_json(line)
@@ -356,7 +438,9 @@ def test_retrieval_only_reports(tmp_path, monkeypatch, filtered):
         assert key in md and getattr(report, key) is not None
     for row in rows:
         (trace,) = row.traces
-        assert trace.route_taken == ("v1_1_version_filter" if filtered else "v0_naive")
+        assert trace.route_taken == route
+        assert trace.config_snapshot["retrieval"]["use_title_enrichment"] is titled
+        assert trace.config_snapshot["retrieval"]["top_k"] == 5
         assert trace.config_snapshot["retrieval"]["use_version_filter"] is filtered
         assert trace.acl_decisions and trace.latency_ms["retrieval_ms"] >= 0
         assert row.passed is None and row.judge is None and row.total_tokens == 0
@@ -365,9 +449,11 @@ def test_retrieval_only_reports(tmp_path, monkeypatch, filtered):
         if gold:
             ranked = ", ".join(h.chunk_id for h in trace.retrieved_chunks)
             assert len(trace.retrieved_chunks) == 5
-            assert f"| {row.case_id} | {', '.join(gold)} | {ranked} |" in md
+            assert list(row.gold_chunk_ranks) == gold
+            assert f"| {row.case_id} |" in md and f"| {ranked} |" in md
         else:
             assert row.case_id not in md
+    assert any(rank and rank > 5 for r in rows for rank in r.gold_chunk_ranks.values())
 
 
 def test_judge_transport_and_gates(monkeypatch):

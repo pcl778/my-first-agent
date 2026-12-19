@@ -68,11 +68,18 @@ def run_v0(
     snapshot["agent"].update(
         use_multi_step=False, use_clarification=False, use_calculator=False
     )
+    route = "v0_naive"
+    if use_version_filter:
+        route = (
+            "v1_2_title_enrichment"
+            if settings.retrieval.use_title_enrichment
+            else "v1_1_version_filter"
+        )
     trace = InternalTrace(
         request_id=request_id,
         user_id=request.user.user_id,
         tenant_id=request.user.tenant_id,
-        route_taken="v1_1_version_filter" if use_version_filter else "v0_naive",
+        route_taken=route,
         steps=1,
         config_snapshot=snapshot,
         internal_reason="no_evidence" if rejected and llm is not None else "",

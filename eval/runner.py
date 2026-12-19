@@ -2,7 +2,7 @@ import argparse
 import sys
 from collections.abc import Callable
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,9 +16,10 @@ from cxsim_agent.schemas import (
 )
 
 from .judge import JudgeClient, LLMJudgeClient
-from .metrics import evaluate_case, summarize
+from .metrics import evaluate_case, retrieval_metrics, summarize
 from .schemas import CaseEvalResult, EvalCase, EvalReport
 
+RankFn = Callable[[EvalCase], dict[str, int]]
 PipelineFn = Callable[[QueryRequest], tuple[PublicResponse, InternalTrace]]
 CORPUS = Path("data/corpus")
 
@@ -53,6 +54,7 @@ def run_case(
     chunks: dict[str, DocumentChunk],
     judge: JudgeClient | None = None,
     retrieval_only: bool = False,
+    rank_all: RankFn | None = None,
 ) -> CaseEvalResult:
     scripted = not retrieval_only and case.turn_mode == "multi_turn_scripted"
     user = ScriptedUser(case.user_slots)
@@ -88,14 +90,23 @@ def run_case(
         user.repeats,
         complete,
         retrieval_only=retrieval_only,
+        gold_chunk_ranks=rank_all(case)
+        if retrieval_only and rank_all and case.expected_chunk_ids
+        else None,
     )
 
 
 def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
     lines = ["| L1 指标 | 值 | 样本数 |", "|---|---:|---:|"]
-    for key in ("hit_at_1", "recall_at_3", "mrr", "multi_hop_doc_complete"):
+    samples = {
+        "chunk_recall_at_5": "recall_at_5",
+        "multi_hop_chunk_recall_at_5": "multi_hop_chunk_complete_at_5",
+        "multi_hop_chunk_completeness_at_5": "multi_hop_chunk_complete_at_5",
+    }
+    for key in ("hit_at_1", "recall_at_3", "mrr", "multi_hop_doc_complete", *samples):
         value = getattr(report, key)
-        n = sum(getattr(row, key) is not None for row in report.results)
+        field = samples.get(key, key)
+        n = sum(getattr(row, field) is not None for row in report.results)
         score = f"{value:.6g}" if value is not None else "N/A"
         lines.append(f"| {key} | {score} | {n} |")
     lines.extend(
@@ -103,16 +114,24 @@ def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
             "",
             "## 逐题 Top-5 召回对照表",
             "",
-            "| case_id | 金标切片 | Top-5（按排名） |",
-            "|---|---|---|",
+            "全量排名从 1 起算。N/A 表示未提供全量排名或该切片不在候选中。",
+            "",
+            "| case_id | 理论上限@5 | 实际 Recall@5 | 缺失切片 | 金标全量排名 | Top-5（按排名） |",
+            "|---|---:|---:|---|---|---|",
         ]
     )
     for case, row in zip(cases, report.results, strict=True):
         if case.expected_chunk_ids:
             hits = row.traces[-1].retrieved_chunks[:5]
             ranked = ", ".join(h.chunk_id for h in hits) or "—"
+            ranks = ", ".join(
+                f"{key}: {row.gold_chunk_ranks.get(key) or 'N/A'}"
+                for key in case.expected_chunk_ids
+            )
             lines.append(
-                f"| {case.case_id} | {', '.join(case.expected_chunk_ids)} | {ranked} |"
+                f"| {case.case_id} | {row.theoretical_max_recall_at_5:.6g} "
+                f"| {row.recall_at_5:.6g} | {', '.join(row.missing_chunks) or '—'} "
+                f"| {ranks} | {ranked} |"
             )
     return lines
 
@@ -164,17 +183,34 @@ def write_report(
     )
 
 
-def v0_pipeline(settings: Settings, retrieval_only: bool = False) -> PipelineFn:
+def v0_pipeline(
+    settings: Settings, retrieval_only: bool = False
+) -> tuple[PipelineFn, RankFn]:
     from cxsim_agent.clients import OpenAICompatLLMClient, SiliconFlowEmbeddingClient
     from cxsim_agent.pipelines.v0_naive import run_v0
     from cxsim_agent.retrieval.vector_store import VectorStore
 
     store = VectorStore(
-        SiliconFlowEmbeddingClient(settings), settings.siliconflow_model_name
+        SiliconFlowEmbeddingClient(settings),
+        settings.siliconflow_model_name,
+        use_title_enrichment=settings.retrieval.use_title_enrichment,
     )
     store.index_corpus(CORPUS)
+    if retrieval_only:
+        # Top-5 与随后的全量诊断共用同一个问题向量。
+        store.embed_question = lru_cache(maxsize=1)(store.embed_question)
     llm = None if retrieval_only else OpenAICompatLLMClient(settings)
-    return partial(run_v0, store=store, llm=llm, settings=settings)
+
+    def rank_all(case: EvalCase) -> dict[str, int]:
+        hits = store.rank_all(
+            case.question,
+            case.user,
+            acl_prefilter=settings.retrieval.acl_prefilter,
+            use_version_filter=settings.retrieval.use_version_filter,
+        )
+        return {chunk.chunk_id: i for i, (chunk, _) in enumerate(hits, 1)}
+
+    return partial(run_v0, store=store, llm=llm, settings=settings), rank_all
 
 
 def main(
@@ -196,6 +232,10 @@ def main(
     parser.add_argument(
         "--retrieval-only", action="store_true", help="仅评测检索，仍需 Embedding"
     )
+    parser.add_argument(
+        "--title-enrichment", action="store_true", help="增强切片向量化文本"
+    )
+    parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算 L1")
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
     parser.add_argument("--output-dir", type=Path, default=Path("eval/reports"))
     parser.add_argument("--run-name")
@@ -208,6 +248,35 @@ def main(
         parser.error("run-name 不得包含路径")
     cases = load_cases(args.split)
     chunks = {c.chunk_id: c for c in load_corpus(CORPUS)[1]}
+    if args.rescore_jsonl:
+        source = args.rescore_jsonl
+        if source.resolve() == (args.output_dir / f"{name}.jsonl").resolve():
+            parser.error("离线重算不得覆盖输入文件，请更换 run-name 或 output-dir")
+        by_id = {case.case_id: case for case in cases}
+        results = []
+        matched = []
+        for line in source.read_text(encoding="utf-8").splitlines():
+            row = CaseEvalResult.model_validate_json(line)
+            if row.case_id not in by_id:
+                parser.error(f"{row.case_id} 不在 {args.split} 评测集中")
+            case = by_id[row.case_id]
+            metrics = retrieval_metrics(
+                case, row.traces[-1], chunks, row.gold_chunk_ranks
+            )
+            results.append(row.model_copy(update=metrics))
+            matched.append(case)
+        report = summarize(results)
+        write_report(
+            report,
+            args.output_dir,
+            name,
+            f"{args.split} · 离线重算 {source.name}",
+            matched,
+        )
+        print(args.output_dir / f"{name}.md", args.output_dir / f"{name}.jsonl")
+        return report
+
+    rank_all = None
     if args.no_judge or args.retrieval_only:
         judge = None
     elif judge is None:
@@ -216,17 +285,26 @@ def main(
         settings = Settings()
         settings.retrieval.acl_prefilter = not args.no_acl
         settings.retrieval.use_version_filter = args.version_filter
+        settings.retrieval.use_title_enrichment = args.title_enrichment
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
-        pipeline = v0_pipeline(settings, retrieval_only=args.retrieval_only)
+        pipeline, rank_all = v0_pipeline(settings, retrieval_only=args.retrieval_only)
     report = summarize(
         [
-            run_case(case, pipeline, chunks, judge, retrieval_only=args.retrieval_only)
+            run_case(
+                case,
+                pipeline,
+                chunks,
+                judge,
+                retrieval_only=args.retrieval_only,
+                rank_all=rank_all,
+            )
             for case in cases
         ]
     )
     description = (
         f"{args.pipeline} · {args.split} · ACL={not args.no_acl} · Judge={judge is not None}"
+        f" · use_title_enrichment={args.title_enrichment}"
         f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
     )
     write_report(

@@ -12,6 +12,16 @@ from ..schemas import AclDecision, DocumentChunk, UserIdentity
 from .version_filter import select_effective_docs
 
 
+def _embedding_text(chunk: DocumentChunk, use_title_enrichment: bool) -> str:
+    if not use_title_enrichment:
+        return chunk.text
+    doc = chunk.meta
+    return (
+        f"文档：{doc.title}（{doc.doc_id}，{doc.version}）\n"
+        f"章节：{chunk.section}\n{chunk.text}"
+    )
+
+
 def _metadata(chunk: DocumentChunk) -> dict:
     doc = chunk.meta
     return {
@@ -37,7 +47,9 @@ class VectorStore:
         embedder: EmbeddingClient,
         embedding_model_name: str,
         db_dir: Path = Path("chroma_db"),
+        use_title_enrichment: bool = False,
     ):
+        self.use_title_enrichment = use_title_enrichment
         self.embedder = embedder
         self.model_name = embedding_model_name
         self.client = chromadb.PersistentClient(
@@ -53,10 +65,14 @@ class VectorStore:
         docs, chunks = load_corpus(corpus_dir)
         if not chunks:
             raise ValueError("语料目录中没有切片")
+        # 旧索引只含原文，旧指纹仅在关闭增强时有效。
+        legacy = digest.hexdigest()
+        digest.update(f"use_title_enrichment={self.use_title_enrichment}".encode())
         fingerprint = digest.hexdigest()
+        valid = {fingerprint} if self.use_title_enrichment else {fingerprint, legacy}
         self.docs = docs
         self.chunks = {c.chunk_id: c for c in chunks}
-        name = "cxsim_corpus"
+        name = "cxsim_corpus_titled" if self.use_title_enrichment else "cxsim_corpus"
         try:
             existing = self.client.get_collection(name, embedding_function=None)
         except NotFoundError:
@@ -64,13 +80,13 @@ class VectorStore:
         if (
             not force_rebuild
             and existing is not None
-            and (existing.metadata or {}).get("fingerprint") == fingerprint
+            and (existing.metadata or {}).get("fingerprint") in valid
             and existing.count() == len(chunks)
         ):
             self.collection = existing
             return True
 
-        texts = [c.text for c in chunks]
+        texts = [_embedding_text(c, self.use_title_enrichment) for c in chunks]
         vectors = self.embedder.embed_texts(texts)
         if existing is not None:
             self.client.delete_collection(name)
@@ -86,10 +102,30 @@ class VectorStore:
         self.collection.add(
             ids=list(self.chunks),
             embeddings=vectors,
-            documents=texts,
+            documents=[c.text for c in chunks],
             metadatas=[_metadata(c) for c in chunks],
         )
         return False
+
+    def embed_question(self, question: str) -> list[list[float]]:
+        return self.embedder.embed_texts([question])
+
+    def rank_all(
+        self,
+        question: str,
+        user: UserIdentity,
+        acl_prefilter: bool = True,
+        use_version_filter: bool = False,
+    ) -> list[tuple[DocumentChunk, float]]:
+        # search 会将上限收窄至实际候选数。
+        hits, _ = self.search(
+            question,
+            user,
+            top_k=len(self.chunks),
+            acl_prefilter=acl_prefilter,
+            use_version_filter=use_version_filter,
+        )
+        return hits
 
     def search(
         self,
@@ -116,7 +152,7 @@ class VectorStore:
         if effective_k <= 0:
             return [], decisions
         result = self.collection.query(
-            query_embeddings=self.embedder.embed_texts([question]),
+            query_embeddings=self.embed_question(question),
             n_results=effective_k,
             include=["distances"],
             **filters,

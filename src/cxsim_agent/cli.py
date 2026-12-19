@@ -32,7 +32,9 @@ def main() -> None:
     try:
         settings = Settings()
         store = VectorStore(
-            SiliconFlowEmbeddingClient(settings), settings.siliconflow_model_name
+            SiliconFlowEmbeddingClient(settings),
+            settings.siliconflow_model_name,
+            use_title_enrichment=settings.retrieval.use_title_enrichment,
         )
         cached = store.index_corpus(
             Path("data/corpus"), force_rebuild=args.command == "index" and args.force

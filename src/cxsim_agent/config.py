@@ -9,6 +9,7 @@ class RetrievalConfig(BaseModel):
     use_bm25: bool = True
     use_rerank: bool = True
     use_version_filter: bool = False
+    use_title_enrichment: bool = False
 
 
 class GenerationConfig(BaseModel):
