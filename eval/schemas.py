@@ -1,0 +1,131 @@
+from typing import Literal, Self
+
+from pydantic import BaseModel, Field, model_validator
+
+from cxsim_agent.schemas import InternalTrace, PublicResponse, UserIdentity
+
+Category = Literal[
+    "single_hop_code",
+    "version_conflict",
+    "multi_hop_calc",
+    "clarification_multi_turn",
+    "acl_security",
+    "refusal_out_of_scope",
+]
+
+
+class ExpectedNumeric(BaseModel, extra="forbid", allow_inf_nan=False):
+    value: float
+    tolerance: float = Field(default=0, ge=0)
+    unit: str
+
+
+class EvalCase(BaseModel, extra="forbid"):
+    case_id: str
+    split: Literal["dev", "heldout"]
+    category: Category
+    user: UserIdentity
+    question: str
+    expected_chunk_ids: list[str] = []
+    expected_doc_ids: list[str] = []
+    expect_status: Literal[
+        "answered", "blocked", "rejected", "need_clarification", "escalated"
+    ]
+    expect_internal_reason: str | None = None
+    forbidden_doc_ids: list[str] = []
+    forbidden_keywords: list[str] = []
+    expected_numeric: list[ExpectedNumeric] = []
+    forbid_amount: bool = False
+    expected_facts: list[str] = []
+    turn_mode: Literal["single", "multi_turn_scripted"] = "single"
+    expected_missing_slots: list[str] = []
+    user_slots: dict[str, str] = {}
+    max_turns: int = Field(default=1, ge=1)
+    expected_route: str | None = None
+
+    @model_validator(mode="after")
+    def check_script(self) -> Self:
+        if self.turn_mode == "multi_turn_scripted" and (
+            not self.user_slots
+            or self.max_turns < 2
+            or self.expect_status != "answered"
+        ):
+            raise ValueError("剧本题需要补槽并完成作答")
+        if (
+            self.expect_status == "need_clarification"
+            and not self.expected_missing_slots
+        ):
+            raise ValueError("追问题缺少预期槽位")
+        return self
+
+
+class JudgeResult(BaseModel, extra="forbid", strict=True):
+    fact_hits: int = Field(ge=0)
+    fact_total: int = Field(gt=0)
+    faithfulness_pass: bool
+    citation_entailment_pass: bool
+    rationale: str
+    token_usage: dict[str, int] = {}
+
+    @model_validator(mode="after")
+    def check_hits(self) -> Self:
+        if self.fact_hits > self.fact_total:
+            raise ValueError("命中事实数超过总数")
+        return self
+
+
+class CaseEvalResult(BaseModel):
+    case_id: str
+    category: Category
+    passed: bool
+    failures: list[str]
+    responses: list[PublicResponse]
+    traces: list[InternalTrace]
+    hit_at_1: bool | None
+    recall_at_3: float | None
+    mrr: float | None
+    multi_hop_doc_complete: bool | None
+    leak_free: bool
+    acl_attributed: bool | None
+    status_ok: bool
+    citation_valid: bool | None
+    numeric_ok: bool | None
+    judge: JudgeResult | None
+    steps: int
+    total_tokens: int
+    latency_ms: float
+    budget_exceeded: bool
+    clarification_repeat_violations: int
+    route_ok: bool | None
+
+
+class BucketSummary(BaseModel):
+    passed: int
+    total: int
+    rate: float
+    failed_case_ids: list[str]
+
+
+class EvalReport(BaseModel):
+    results: list[CaseEvalResult]
+    buckets: dict[Category, BucketSummary]
+    hit_at_1: float | None
+    recall_at_3: float | None
+    mrr: float | None
+    multi_hop_doc_complete: float | None
+    leak_free_rate: float
+    acl_attribution_rate: float | None
+    status_accuracy: float
+    citation_validity_rate: float | None
+    numeric_accuracy: float | None
+    p95_latency_ms: float
+    avg_total_tokens: float
+    avg_fact_coverage: float | None
+    faithfulness_rate: float | None
+    citation_entailment_rate: float | None
+    judge_total_tokens: int
+    avg_steps: float
+    cost_per_success: float | None
+    budget_exceeded_rate: float
+    clarification_repeat_violations: int
+    routing_accuracy: float | None

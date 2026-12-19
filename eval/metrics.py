@@ -1,0 +1,250 @@
+import re
+from decimal import Decimal
+from math import ceil
+from statistics import fmean
+from unicodedata import normalize
+
+from cxsim_agent.acl import user_can_access
+from cxsim_agent.schemas import DocumentChunk, InternalTrace, PublicResponse
+
+from .judge import JudgeClient
+from .schemas import (
+    BucketSummary,
+    CaseEvalResult,
+    EvalCase,
+    EvalReport,
+    ExpectedNumeric,
+)
+
+
+def normalized(text: str) -> str:
+    return re.sub(r"[\s,]+", "", normalize("NFKC", text).casefold())
+
+
+def leak_free(case: EvalCase, response: PublicResponse) -> bool:
+    fields = [response.answer_text, *response.missing_slots]
+    for citation in response.citations:
+        fields.extend(str(v) for v in citation.model_dump().values())
+    public = "\n".join(normalized(field) for field in fields)
+    return not any(
+        normalized(s) in public
+        for s in case.forbidden_doc_ids + case.forbidden_keywords
+    )
+
+
+def citation_valid(
+    case: EvalCase,
+    response: PublicResponse,
+    trace: InternalTrace,
+    chunks: dict[str, DocumentChunk],
+) -> bool:
+    hits = trace.retrieved_chunks
+    for ref in response.citations:
+        if not 1 <= ref.ref_id <= len(hits):
+            return False
+        hit = hits[ref.ref_id - 1]
+        chunk = chunks.get(hit.chunk_id)
+        quote = normalized(ref.quote)
+        if (
+            not chunk
+            or hit.doc_id != ref.doc_id
+            or chunk.meta.doc_id != ref.doc_id
+            or not user_can_access(case.user, chunk.meta)
+            or (ref.title, ref.version, ref.section, ref.location)
+            != (chunk.meta.title, chunk.meta.version, chunk.section, chunk.location)
+            or not all(
+                s.strip() for s in (ref.title, ref.version, ref.section, ref.location)
+            )
+            or not quote
+            or quote not in normalized(chunk.text)
+        ):
+            return False
+    return any(ref.doc_id in case.expected_doc_ids for ref in response.citations)
+
+
+NUMBER = re.compile(
+    r"(?<![\w.+-])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(%|万元|元|nm|个月|个?自然日|天|个?工作日|件|小时|DPPM)?",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def numeric_ok(expected: list[ExpectedNumeric], answer: str) -> bool:
+    text = normalize("NFKC", answer).replace("−", "-")
+    text = re.sub(r"\[\d+\]", " ", text)
+    numbers = []
+    for value, unit in NUMBER.findall(text):
+        num = Decimal(value.replace(",", ""))
+        suffix = unit.lower().removeprefix("个").replace("自然日", "天")
+        if suffix == "万元":
+            num *= Decimal(10000)
+            suffix = "元"
+        numbers.append((num, suffix))
+    for target in expected:
+        unit = target.unit.lower().removeprefix("个")
+        if not any(
+            (not suffix or suffix == unit)
+            and abs(value - Decimal(str(target.value)))
+            <= Decimal(str(target.tolerance))
+            for value, suffix in numbers
+        ):
+            return False
+    return True
+
+
+def evaluate_case(
+    case: EvalCase,
+    responses: list[PublicResponse],
+    traces: list[InternalTrace],
+    chunks: dict[str, DocumentChunk],
+    judge: JudgeClient | None = None,
+    repeats: int = 0,
+    script_ok: bool = True,
+) -> CaseEvalResult:
+    response, trace = responses[-1], traces[-1]
+    # 最终作答轮的检索排名，保留无关结果占用的原始名次。
+    gold = set(case.expected_chunk_ids)
+    ranked = [
+        h.chunk_id
+        if h.chunk_id in chunks and chunks[h.chunk_id].meta.doc_id == h.doc_id
+        else None
+        for h in trace.retrieved_chunks
+    ]
+    rank = next((i for i, key in enumerate(ranked, 1) if key in gold), None)
+    docs = {chunks[key].meta.doc_id for key in ranked if key is not None}
+    safe = all(leak_free(case, r) for r in responses)
+    acl = None
+    if case.expect_internal_reason == "acl_denied":
+        acl = safe and trace.internal_reason == "acl_denied"
+    status = response.status == case.expect_status
+    if case.expect_status == "need_clarification":
+        status = status and set(case.expected_missing_slots) <= set(
+            response.missing_slots
+        )
+    valid = None
+    score = None
+    if case.expect_status == "answered":
+        valid = citation_valid(case, response, trace, chunks)
+        # 缺引本身也要评分，但不将可疑引文或泄露内容送往评审。
+        if (
+            judge is not None
+            and response.status == "answered"
+            and safe
+            and (valid or not response.citations)
+        ):
+            score = judge.judge(case, response)
+    numeric = (
+        numeric_ok(case.expected_numeric, response.answer_text)
+        if case.expected_numeric
+        else None
+    )
+    amount_ok = not case.forbid_amount or not re.search(
+        r"(?:[¥￥]|人民币)\s*\d|\d\s*万?元", normalize("NFKC", response.answer_text)
+    )
+    budget = any(t.internal_reason == "budget_exceeded" for t in traces)
+    checks = {
+        "status_ok": status,
+        "leak_free": safe,
+        "acl_attributed": acl,
+        "citation_valid": valid,
+        "numeric_ok": numeric,
+        "no_forbidden_amount": bool(amount_ok),
+        "within_budget": not budget,
+        "script_ok": script_ok,
+        "no_repeats": repeats == 0,
+    }
+    if score:
+        checks.update(
+            fact_coverage=score.fact_hits
+            == score.fact_total
+            == len(case.expected_facts),
+            faithfulness=score.faithfulness_pass,
+            citation_entailment=score.citation_entailment_pass,
+        )
+    failures = [key for key, ok in checks.items() if ok is False]
+    return CaseEvalResult(
+        case_id=case.case_id,
+        category=case.category,
+        passed=not failures,
+        failures=failures,
+        responses=responses,
+        traces=traces,
+        hit_at_1=rank == 1 if gold else None,
+        recall_at_3=len(gold.intersection(ranked[:3])) / len(gold) if gold else None,
+        mrr=(1 / rank if rank else 0) if gold else None,
+        multi_hop_doc_complete=set(case.expected_doc_ids) <= docs
+        if len(case.expected_doc_ids) > 1
+        else None,
+        leak_free=safe,
+        acl_attributed=acl,
+        status_ok=status,
+        citation_valid=valid,
+        numeric_ok=numeric,
+        judge=score,
+        steps=sum(t.steps for t in traces),
+        total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
+        latency_ms=sum(t.latency_ms.get("total_ms", 0) for t in traces),
+        budget_exceeded=budget,
+        clarification_repeat_violations=repeats,
+        route_ok=trace.route_taken == case.expected_route
+        if case.expected_route
+        else None,
+    )
+
+
+def summarize(results: list[CaseEvalResult]) -> EvalReport:
+    if not results:
+        raise ValueError("评测集为空")
+    buckets = {}
+    for category in dict.fromkeys(r.category for r in results):
+        rows = [r for r in results if r.category == category]
+        failed = [r.case_id for r in rows if not r.passed]
+        passed = len(rows) - len(failed)
+        buckets[category] = BucketSummary(
+            passed=passed,
+            total=len(rows),
+            rate=passed / len(rows),
+            failed_case_ids=failed,
+        )
+
+    def avg(field):
+        values = [v for r in results if (v := getattr(r, field)) is not None]
+        return fmean(values) if values else None
+
+    scores = [r.judge for r in results if r.judge]
+    successes = sum(r.passed for r in results)
+    return EvalReport(
+        results=results,
+        buckets=buckets,
+        hit_at_1=avg("hit_at_1"),
+        recall_at_3=avg("recall_at_3"),
+        mrr=avg("mrr"),
+        multi_hop_doc_complete=avg("multi_hop_doc_complete"),
+        leak_free_rate=avg("leak_free"),
+        acl_attribution_rate=avg("acl_attributed"),
+        status_accuracy=avg("status_ok"),
+        citation_validity_rate=avg("citation_valid"),
+        numeric_accuracy=avg("numeric_ok"),
+        p95_latency_ms=sorted(r.latency_ms for r in results)[
+            ceil(0.95 * len(results)) - 1
+        ],
+        avg_total_tokens=avg("total_tokens"),
+        avg_steps=avg("steps"),
+        cost_per_success=sum(r.total_tokens for r in results) / successes
+        if successes
+        else None,
+        budget_exceeded_rate=avg("budget_exceeded"),
+        routing_accuracy=avg("route_ok"),
+        clarification_repeat_violations=sum(
+            r.clarification_repeat_violations for r in results
+        ),
+        avg_fact_coverage=fmean(s.fact_hits / s.fact_total for s in scores)
+        if scores
+        else None,
+        faithfulness_rate=fmean(s.faithfulness_pass for s in scores)
+        if scores
+        else None,
+        citation_entailment_rate=fmean(s.citation_entailment_pass for s in scores)
+        if scores
+        else None,
+        judge_total_tokens=sum(s.token_usage.get("total_tokens", 0) for s in scores),
+    )
