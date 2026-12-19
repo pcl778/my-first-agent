@@ -96,6 +96,8 @@ class CaseEvalResult(BaseModel):
     multi_hop_chunk_complete_at_k: bool | None = None
     retrieval_dependent: bool = False
     prompt_tokens: int = 0
+    rerank_input_tokens: int = 0
+    rerank_ms: float = 0.0
     gold_chunk_ranks: dict[str, int | None] = Field(default_factory=dict)
     leak_free: bool | None
     acl_attributed: bool | None
@@ -133,6 +135,8 @@ class EvalReport(BaseModel):
     multi_hop_chunk_recall_at_k: float | None = None
     multi_hop_chunk_completeness_at_k: float | None = None
     avg_prompt_tokens: float = 0.0
+    avg_rerank_tokens: float = 0.0
+    p95_rerank_latency_ms: float = 0.0
     overall_passed: int = 0
     overall_total: int = 0
     overall_pass_rate: float = 0.0

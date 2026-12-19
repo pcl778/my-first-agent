@@ -8,9 +8,16 @@ class RetrievalConfig(BaseModel):
     top_k: int = Field(default=5, gt=0)
     acl_prefilter: bool = True
     use_bm25: bool = False
-    use_rerank: bool = True
+    use_rerank: bool = False
+    rerank_candidates: int = Field(default=10, gt=0)
     use_version_filter: bool = False
     use_title_enrichment: bool = False
+
+    @model_validator(mode="after")
+    def check_candidates(self) -> Self:
+        if self.use_rerank and self.rerank_candidates < self.top_k:
+            raise ValueError("rerank_candidates 不能小于 top_k")
+        return self
 
 
 class GenerationConfig(BaseModel):
@@ -43,7 +50,7 @@ class Settings(BaseSettings):
     siliconflow_api_key: SecretStr = Field(exclude=True, repr=False)
     siliconflow_base_url: str
     siliconflow_model_name: str
-    siliconflow_rerank_model: str | None = None
+    siliconflow_rerank_model: str = "BAAI/bge-reranker-v2-m3"
 
     judge_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     judge_base_url: str | None = None

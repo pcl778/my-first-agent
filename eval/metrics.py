@@ -102,6 +102,15 @@ def prompt_tokens(traces: list[InternalTrace]) -> int:
     return sum(t.token_usage.get("prompt_tokens", 0) for t in traces)
 
 
+def rerank_metrics(traces: list[InternalTrace]) -> dict:
+    return {
+        "rerank_input_tokens": sum(
+            t.token_usage.get("rerank_input_tokens", 0) for t in traces
+        ),
+        "rerank_ms": sum(t.latency_ms.get("rerank_ms", 0) for t in traces),
+    }
+
+
 def retrieval_metrics(
     case: EvalCase,
     trace: InternalTrace,
@@ -164,6 +173,7 @@ def evaluate_case(
         traces=traces,
         **retrieval_metrics(case, trace, chunks, gold_chunk_ranks or {}),
         prompt_tokens=prompt_tokens(traces),
+        **rerank_metrics(traces),
         steps=sum(t.steps for t in traces),
         total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
         latency_ms=sum(t.latency_ms.get("total_ms", 0) for t in traces),
@@ -291,6 +301,10 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         multi_hop_chunk_recall_at_k=avg("recall_at_k", multi),
         multi_hop_chunk_completeness_at_k=avg("multi_hop_chunk_complete_at_k"),
         avg_prompt_tokens=avg("prompt_tokens"),
+        avg_rerank_tokens=avg("rerank_input_tokens"),
+        p95_rerank_latency_ms=sorted(r.rerank_ms for r in results)[
+            ceil(0.95 * len(results)) - 1
+        ],
         hit_at_1=avg("hit_at_1"),
         recall_at_3=avg("recall_at_3"),
         chunk_recall_at_5=avg("recall_at_5"),

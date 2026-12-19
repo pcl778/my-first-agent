@@ -28,24 +28,38 @@ def main() -> None:
     )
     for flag in ("version-filter", "title-enrichment", "bm25"):
         ask.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction)
+    ask.add_argument("--rerank", action=argparse.BooleanOptionalAction)
+    ask.add_argument("--rerank-candidates", type=int, default=10)
     ask.add_argument("--show-trace", action="store_true")
     ask.add_argument("--top-k", type=int, default=5)
     ask.add_argument("question")
     args = parser.parse_args()
     if args.command == "ask" and args.top_k < 1:
         parser.error("--top-k 必须 >= 1")
+    if args.command == "ask":
+        if args.rerank_candidates < 1:
+            parser.error("--rerank-candidates 必须 >= 1")
+        if args.rerank and args.no_acl:
+            parser.error("--rerank 不支持 --no-acl")
+        if args.rerank and args.rerank_candidates < args.top_k:
+            parser.error("--rerank-candidates 不能小于 --top-k")
     try:
         settings = Settings()
         if args.command == "ask":
             settings.retrieval.top_k = args.top_k
-            for flag in ("version_filter", "title_enrichment", "bm25"):
+            settings.retrieval.rerank_candidates = args.rerank_candidates
+            for flag in ("version_filter", "title_enrichment", "bm25", "rerank"):
                 value = getattr(args, flag)
                 if value is not None:
                     setattr(settings.retrieval, f"use_{flag}", value)
             if args.no_acl and (
-                settings.retrieval.use_bm25 or settings.retrieval.use_version_filter
+                settings.retrieval.use_bm25
+                or settings.retrieval.use_version_filter
+                or settings.retrieval.use_rerank
             ):
-                parser.error("--no-acl 不能与混合检索或版本过滤同时开启")
+                parser.error("--no-acl 不能与混合检索、重排或版本过滤同时开启")
+            if settings.retrieval.use_rerank and args.rerank_candidates < args.top_k:
+                parser.error("--rerank-candidates 不能小于 --top-k")
         store = VectorStore(
             SiliconFlowEmbeddingClient(settings),
             settings.siliconflow_model_name,

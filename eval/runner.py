@@ -16,7 +16,13 @@ from cxsim_agent.schemas import (
 )
 
 from .judge import JudgeClient, LLMJudgeClient
-from .metrics import evaluate_case, prompt_tokens, retrieval_metrics, summarize
+from .metrics import (
+    evaluate_case,
+    prompt_tokens,
+    rerank_metrics,
+    retrieval_metrics,
+    summarize,
+)
 from .schemas import CaseEvalResult, EvalCase, EvalReport
 
 RankFn = Callable[[EvalCase], dict[str, int]]
@@ -81,6 +87,14 @@ def run_case(
         and user.provided == case.user_slots.keys()
         and responses[-1].status == "answered"
     )
+    ranks = None
+    if retrieval_only and rank_all and case.expected_chunk_ids:
+        ranks = rank_all(case)
+        candidates = traces[-1].reranked_candidate_ids
+        if candidates:
+            remaining = ranks.keys() - set(candidates)
+            full_ranked = candidates + sorted(remaining, key=ranks.get)
+            ranks = {key: i for i, key in enumerate(full_ranked, 1)}
     return evaluate_case(
         case,
         responses,
@@ -90,9 +104,7 @@ def run_case(
         user.repeats,
         complete,
         retrieval_only=retrieval_only,
-        gold_chunk_ranks=rank_all(case)
-        if retrieval_only and rank_all and case.expected_chunk_ids
-        else None,
+        gold_chunk_ranks=ranks,
     )
 
 
@@ -113,6 +125,12 @@ def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
         n = sum(getattr(row, field) is not None for row in report.results)
         score = f"{value:.6g}" if value is not None else "N/A"
         lines.append(f"| {key} | {score} | {n} |")
+    lines.append(
+        f"| avg_rerank_tokens | {report.avg_rerank_tokens:.6g} | {len(report.results)} |"
+    )
+    lines.append(
+        f"| p95_rerank_latency_ms | {report.p95_rerank_latency_ms:.6g} | {len(report.results)} |"
+    )
     lines.extend(
         [
             "",
@@ -166,7 +184,7 @@ def full_lines(report: EvalReport) -> list[str]:
         [
             "",
             "通过要求所有适用的硬断言、剧本与预算检查通过，已评分题还要求事实全覆盖、忠实且引文支撑。检索与路由单独统计。",
-            "无适用样本记为 N/A。多轮按最后一轮计算检索，耗时和消耗累计各轮。成功成本为全部管线 Token 除以成功题数。",
+            "无适用样本记为 N/A。多轮按最后一轮计算检索，耗时和消耗累计各轮。成功成本为生成模型 Token 总数除以成功题数，重排 Token 单独统计。",
             f"Judge 实际评分 {sum(r.judge is not None for r in report.results)} 题。",
             "",
             "| 指标 | 值 |",
@@ -223,7 +241,8 @@ def v0_pipeline(
         hits = store.rank_all(
             case.question,
             case.user,
-            acl_prefilter=settings.retrieval.acl_prefilter,
+            acl_prefilter=settings.retrieval.acl_prefilter
+            or settings.retrieval.use_rerank,
             use_version_filter=settings.retrieval.use_version_filter,
             use_bm25=settings.retrieval.use_bm25,
         )
@@ -255,6 +274,8 @@ def main(
         "--title-enrichment", action="store_true", help="增强切片向量化文本"
     )
     parser.add_argument("--bm25", action="store_true", help="启用 BM25 + RRF 混合检索")
+    parser.add_argument("--rerank", action="store_true")
+    parser.add_argument("--rerank-candidates", type=int, default=10)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算指标")
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
@@ -263,6 +284,12 @@ def main(
     args = parser.parse_args(argv)
     if args.top_k < 1:
         parser.error("--top-k 必须 >= 1")
+    if args.rerank_candidates < 1:
+        parser.error("--rerank-candidates 必须 >= 1")
+    if args.rerank and args.no_acl:
+        parser.error("--rerank 不支持 --no-acl")
+    if args.rerank and args.rerank_candidates < args.top_k:
+        parser.error("--rerank-candidates 不能小于 --top-k")
     if args.no_acl and args.bm25:
         parser.error("--bm25 不支持 --no-acl")
     name = (
@@ -289,6 +316,7 @@ def main(
                 case, row.traces[-1], chunks, row.gold_chunk_ranks
             )
             metrics["prompt_tokens"] = prompt_tokens(row.traces)
+            metrics.update(rerank_metrics(row.traces))
             results.append(row.model_copy(update=metrics))
             matched.append(case)
         report = summarize(results)
@@ -314,6 +342,8 @@ def main(
         settings.retrieval.use_title_enrichment = args.title_enrichment
         settings.retrieval.use_bm25 = args.bm25
         settings.retrieval.top_k = args.top_k
+        settings.retrieval.use_rerank = args.rerank
+        settings.retrieval.rerank_candidates = args.rerank_candidates
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = v0_pipeline(settings, retrieval_only=args.retrieval_only)
@@ -333,6 +363,7 @@ def main(
     description = (
         f"{args.pipeline} · {args.split} · ACL={not args.no_acl} · Judge={judge is not None}"
         f" · use_title_enrichment={args.title_enrichment} · use_bm25={args.bm25} · top_k={args.top_k}"
+        f" · use_rerank={args.rerank} · rerank_candidates={args.rerank_candidates}"
         f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
     )
     write_report(

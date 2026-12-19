@@ -95,6 +95,7 @@ class InternalTrace(BaseModel):
     internal_reason: str = ""
     route_taken: str = ""
     retrieved_chunks: list[ChunkHit] = Field(default_factory=list)
+    reranked_candidate_ids: list[str] = Field(default_factory=list)
     acl_decisions: list[AclDecision] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     steps: int = 0

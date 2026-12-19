@@ -165,8 +165,15 @@ def test_trace_and_public_response(store, settings):
         "prompt_tokens": 20,
         "completion_tokens": 4,
         "total_tokens": 24,
+        "rerank_input_tokens": 0,
     }
-    assert set(trace.latency_ms) == {"retrieval_ms", "generation_ms", "total_ms"}
+    assert set(trace.latency_ms) == {
+        "retrieval_ms",
+        "rerank_ms",
+        "generation_ms",
+        "total_ms",
+    }
+    assert trace.latency_ms["rerank_ms"] == 0
     assert all(ms >= 0 for ms in trace.latency_ms.values())
     snapshot = json.dumps(trace.config_snapshot)
     assert all(
