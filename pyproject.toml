@@ -9,7 +9,11 @@ dependencies = [
     "pyyaml>=6.0",
     "httpx>=0.28",
     "openai>=1.60",
+    "chromadb>=1.0",
 ]
+
+[project.scripts]
+cxsim = "cxsim_agent.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.9"]
