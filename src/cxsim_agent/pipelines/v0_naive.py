@@ -17,13 +17,15 @@ def run_v0(
     start = perf_counter()
     request_id = uuid4().hex
     use_version_filter = settings.retrieval.use_version_filter
-    acl_prefilter = settings.retrieval.acl_prefilter or use_version_filter
+    use_bm25 = settings.retrieval.use_bm25
+    acl_prefilter = settings.retrieval.acl_prefilter or use_version_filter or use_bm25
     hits, decisions = store.search(
         request.question,
         request.user,
         top_k=5,
         acl_prefilter=acl_prefilter,
         use_version_filter=use_version_filter,
+        use_bm25=use_bm25,
     )
     retrieved = perf_counter()
     result = LLMResult(REFUSAL, 0, 0, 0)
@@ -62,14 +64,19 @@ def run_v0(
     )
     snapshot = settings.safe_snapshot()
     snapshot["retrieval"].update(
-        use_bm25=False, use_rerank=False, top_k=5, acl_prefilter=acl_prefilter,
+        use_rerank=False,
+        top_k=5,
+        acl_prefilter=acl_prefilter,
+        score_type="rrf" if use_bm25 else "cosine",
     )
     snapshot["generation"]["use_citation_check"] = False
     snapshot["agent"].update(
         use_multi_step=False, use_clarification=False, use_calculator=False
     )
     route = "v0_naive"
-    if use_version_filter:
+    if use_bm25:
+        route = "v1_3_hybrid"
+    elif use_version_filter:
         route = (
             "v1_2_title_enrichment"
             if settings.retrieval.use_title_enrichment

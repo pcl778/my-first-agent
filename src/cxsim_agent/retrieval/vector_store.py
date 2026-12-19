@@ -1,3 +1,4 @@
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from ..acl import filter_authorized_chunks
 from ..clients import EmbeddingClient
 from ..ingest import load_corpus
 from ..schemas import AclDecision, DocumentChunk, UserIdentity
+from .hybrid import hybrid_rank, tokenize
 from .version_filter import select_effective_docs
 
 
@@ -72,6 +74,8 @@ class VectorStore:
         valid = {fingerprint} if self.use_title_enrichment else {fingerprint, legacy}
         self.docs = docs
         self.chunks = {c.chunk_id: c for c in chunks}
+        # The lexical index always uses verbatim body text, independent of vector enrichment.
+        self.lexical_index = {c.chunk_id: Counter(tokenize(c.text)) for c in chunks}
         name = "cxsim_corpus_titled" if self.use_title_enrichment else "cxsim_corpus"
         try:
             existing = self.client.get_collection(name, embedding_function=None)
@@ -116,6 +120,7 @@ class VectorStore:
         user: UserIdentity,
         acl_prefilter: bool = True,
         use_version_filter: bool = False,
+        use_bm25: bool = False,
     ) -> list[tuple[DocumentChunk, float]]:
         # search 会将上限收窄至实际候选数。
         hits, _ = self.search(
@@ -124,6 +129,7 @@ class VectorStore:
             top_k=len(self.chunks),
             acl_prefilter=acl_prefilter,
             use_version_filter=use_version_filter,
+            use_bm25=use_bm25,
         )
         return hits
 
@@ -134,11 +140,12 @@ class VectorStore:
         top_k: int = 5,
         acl_prefilter: bool = True,
         use_version_filter: bool = False,
+        use_bm25: bool = False,
     ) -> tuple[list[tuple[DocumentChunk, float]], list[AclDecision]]:
         allowed, decisions = filter_authorized_chunks(self.chunks.values(), user)
         filters = {}
         candidate_chunk_count = len(self.chunks)
-        if acl_prefilter or use_version_filter:
+        if acl_prefilter or use_version_filter or use_bm25:
             ids = {c.meta.doc_id for c in allowed}
             if use_version_filter:
                 candidate_docs = [doc for doc in self.docs if doc.doc_id in ids]
@@ -153,10 +160,16 @@ class VectorStore:
             return [], decisions
         result = self.collection.query(
             query_embeddings=self.embed_question(question),
-            n_results=effective_k,
+            # Fuse both full rankings before applying the final context limit.
+            n_results=candidate_chunk_count if use_bm25 else effective_k,
             include=["distances"],
             **filters,
         )
+        if use_bm25:
+            ranked = hybrid_rank(question, result["ids"][0], self.lexical_index)
+            return [
+                (self.chunks[key], score) for key, score in ranked[:effective_k]
+            ], decisions
         hits = [
             (self.chunks[key], max(0.0, 1.0 - distance))
             for key, distance in zip(

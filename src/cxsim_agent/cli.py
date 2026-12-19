@@ -26,11 +26,22 @@ def main() -> None:
     ask.add_argument(
         "--no-acl", action="store_true", help="仅限本地模拟语料越权对照实验"
     )
+    for flag in ("version-filter", "title-enrichment", "bm25"):
+        ask.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction)
     ask.add_argument("--show-trace", action="store_true")
     ask.add_argument("question")
     args = parser.parse_args()
     try:
         settings = Settings()
+        if args.command == "ask":
+            for flag in ("version_filter", "title_enrichment", "bm25"):
+                value = getattr(args, flag)
+                if value is not None:
+                    setattr(settings.retrieval, f"use_{flag}", value)
+            if args.no_acl and (
+                settings.retrieval.use_bm25 or settings.retrieval.use_version_filter
+            ):
+                parser.error("--no-acl 不能与混合检索或版本过滤同时开启")
         store = VectorStore(
             SiliconFlowEmbeddingClient(settings),
             settings.siliconflow_model_name,

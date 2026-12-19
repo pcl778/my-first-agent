@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class RetrievalConfig(BaseModel):
     acl_prefilter: bool = True
-    use_bm25: bool = True
+    use_bm25: bool = False
     use_rerank: bool = True
     use_version_filter: bool = False
     use_title_enrichment: bool = False

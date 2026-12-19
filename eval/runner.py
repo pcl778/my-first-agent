@@ -207,6 +207,7 @@ def v0_pipeline(
             case.user,
             acl_prefilter=settings.retrieval.acl_prefilter,
             use_version_filter=settings.retrieval.use_version_filter,
+            use_bm25=settings.retrieval.use_bm25,
         )
         return {chunk.chunk_id: i for i, (chunk, _) in enumerate(hits, 1)}
 
@@ -235,11 +236,14 @@ def main(
     parser.add_argument(
         "--title-enrichment", action="store_true", help="增强切片向量化文本"
     )
+    parser.add_argument("--bm25", action="store_true", help="启用 BM25 + RRF 混合检索")
     parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算 L1")
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
     parser.add_argument("--output-dir", type=Path, default=Path("eval/reports"))
     parser.add_argument("--run-name")
     args = parser.parse_args(argv)
+    if args.no_acl and args.bm25:
+        parser.error("--bm25 不支持 --no-acl")
     name = (
         args.run_name
         or f"{args.pipeline}-{args.split}-{datetime.now():%Y%m%d-%H%M%S-%f}"
@@ -286,6 +290,7 @@ def main(
         settings.retrieval.acl_prefilter = not args.no_acl
         settings.retrieval.use_version_filter = args.version_filter
         settings.retrieval.use_title_enrichment = args.title_enrichment
+        settings.retrieval.use_bm25 = args.bm25
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = v0_pipeline(settings, retrieval_only=args.retrieval_only)
@@ -304,7 +309,7 @@ def main(
     )
     description = (
         f"{args.pipeline} · {args.split} · ACL={not args.no_acl} · Judge={judge is not None}"
-        f" · use_title_enrichment={args.title_enrichment}"
+        f" · use_title_enrichment={args.title_enrichment} · use_bm25={args.bm25}"
         f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
     )
     write_report(
