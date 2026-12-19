@@ -89,6 +89,13 @@ class CaseEvalResult(BaseModel):
     theoretical_max_recall_at_5: float | None = None
     missing_chunks: list[str] = Field(default_factory=list)
     multi_hop_chunk_complete_at_5: bool | None = None
+    context_k: int = 5
+    recall_at_k: float | None = None
+    theoretical_max_recall_at_k: float | None = None
+    missing_chunks_at_k: list[str] = Field(default_factory=list)
+    multi_hop_chunk_complete_at_k: bool | None = None
+    retrieval_dependent: bool = False
+    prompt_tokens: int = 0
     gold_chunk_ranks: dict[str, int | None] = Field(default_factory=dict)
     leak_free: bool | None
     acl_attributed: bool | None
@@ -121,6 +128,19 @@ class EvalReport(BaseModel):
     chunk_recall_at_5: float | None = None
     multi_hop_chunk_recall_at_5: float | None = None
     multi_hop_chunk_completeness_at_5: float | None = None
+    context_k: int = 5
+    chunk_recall_at_k: float | None = None
+    multi_hop_chunk_recall_at_k: float | None = None
+    multi_hop_chunk_completeness_at_k: float | None = None
+    avg_prompt_tokens: float = 0.0
+    overall_passed: int = 0
+    overall_total: int = 0
+    overall_pass_rate: float = 0.0
+    retrieval_subset_passed: int = 0
+    retrieval_subset_total: int = 0
+    retrieval_subset_pass_rate: float | None = None
+    retrieval_subset_failed_case_ids: list[str] = Field(default_factory=list)
+    retrieval_subset_cost_per_success: float | None = None
     leak_free_rate: float | None
     acl_attribution_rate: float | None
     status_accuracy: float | None

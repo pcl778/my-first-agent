@@ -16,7 +16,7 @@ from cxsim_agent.schemas import (
 )
 
 from .judge import JudgeClient, LLMJudgeClient
-from .metrics import evaluate_case, retrieval_metrics, summarize
+from .metrics import evaluate_case, prompt_tokens, retrieval_metrics, summarize
 from .schemas import CaseEvalResult, EvalCase, EvalReport
 
 RankFn = Callable[[EvalCase], dict[str, int]]
@@ -98,7 +98,11 @@ def run_case(
 
 def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
     lines = ["| L1 指标 | 值 | 样本数 |", "|---|---:|---:|"]
+    k = report.context_k
     samples = {
+        "chunk_recall_at_k": "recall_at_k",
+        "multi_hop_chunk_recall_at_k": "multi_hop_chunk_complete_at_k",
+        "multi_hop_chunk_completeness_at_k": "multi_hop_chunk_complete_at_k",
         "chunk_recall_at_5": "recall_at_5",
         "multi_hop_chunk_recall_at_5": "multi_hop_chunk_complete_at_5",
         "multi_hop_chunk_completeness_at_5": "multi_hop_chunk_complete_at_5",
@@ -112,32 +116,45 @@ def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
     lines.extend(
         [
             "",
-            "## 逐题 Top-5 召回对照表",
+            f"## 逐题 Top-{k} 召回对照表",
             "",
             "全量排名从 1 起算。N/A 表示未提供全量排名或该切片不在候选中。",
             "",
-            "| case_id | 理论上限@5 | 实际 Recall@5 | 缺失切片 | 金标全量排名 | Top-5（按排名） |",
+            f"| case_id | 理论上限@{k} | 实际 Recall@{k} | 缺失切片 | 金标全量排名 | Top-{k}（按排名） |",
             "|---|---:|---:|---|---|---|",
         ]
     )
     for case, row in zip(cases, report.results, strict=True):
         if case.expected_chunk_ids:
-            hits = row.traces[-1].retrieved_chunks[:5]
+            hits = row.traces[-1].retrieved_chunks[:k]
             ranked = ", ".join(h.chunk_id for h in hits) or "—"
             ranks = ", ".join(
                 f"{key}: {row.gold_chunk_ranks.get(key) or 'N/A'}"
                 for key in case.expected_chunk_ids
             )
             lines.append(
-                f"| {case.case_id} | {row.theoretical_max_recall_at_5:.6g} "
-                f"| {row.recall_at_5:.6g} | {', '.join(row.missing_chunks) or '—'} "
+                f"| {case.case_id} | {row.theoretical_max_recall_at_k:.6g} "
+                f"| {row.recall_at_k:.6g} | {', '.join(row.missing_chunks_at_k) or '—'} "
                 f"| {ranks} | {ranked} |"
             )
     return lines
 
 
 def full_lines(report: EvalReport) -> list[str]:
+    rate = report.retrieval_subset_pass_rate
+    subset_rate = f"{rate:.1%}" if rate is not None else "N/A"
     lines = [
+        (
+            f"**总通过率** {report.overall_pass_rate:.1%} "
+            f"({report.overall_passed}/{report.overall_total})"
+        ),
+        "",
+        (
+            f"**检索强依赖单轮子集通过率** {subset_rate} "
+            f"({report.retrieval_subset_passed}/{report.retrieval_subset_total})，"
+            f"失败 case_id 为 {', '.join(report.retrieval_subset_failed_case_ids) or '—'}"
+        ),
+        "",
         "| 分桶 | passed/total | 通过率 | 失败 case_id |",
         "|---|---:|---:|---|",
     ]
@@ -156,7 +173,8 @@ def full_lines(report: EvalReport) -> list[str]:
             "|---|---:|",
         ]
     )
-    for key, value in report.model_dump(exclude={"results", "buckets"}).items():
+    exclude = {"results", "buckets", "retrieval_subset_failed_case_ids"}
+    for key, value in report.model_dump(exclude=exclude).items():
         lines.append(
             f"| {key} | {value:.6g} |" if value is not None else f"| {key} | N/A |"
         )
@@ -197,7 +215,7 @@ def v0_pipeline(
     )
     store.index_corpus(CORPUS)
     if retrieval_only:
-        # Top-5 与随后的全量诊断共用同一个问题向量。
+        # Top-K 与随后的全量诊断共用同一个问题向量。
         store.embed_question = lru_cache(maxsize=1)(store.embed_question)
     llm = None if retrieval_only else OpenAICompatLLMClient(settings)
 
@@ -237,11 +255,14 @@ def main(
         "--title-enrichment", action="store_true", help="增强切片向量化文本"
     )
     parser.add_argument("--bm25", action="store_true", help="启用 BM25 + RRF 混合检索")
-    parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算 L1")
+    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算指标")
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
     parser.add_argument("--output-dir", type=Path, default=Path("eval/reports"))
     parser.add_argument("--run-name")
     args = parser.parse_args(argv)
+    if args.top_k < 1:
+        parser.error("--top-k 必须 >= 1")
     if args.no_acl and args.bm25:
         parser.error("--bm25 不支持 --no-acl")
     name = (
@@ -267,6 +288,7 @@ def main(
             metrics = retrieval_metrics(
                 case, row.traces[-1], chunks, row.gold_chunk_ranks
             )
+            metrics["prompt_tokens"] = prompt_tokens(row.traces)
             results.append(row.model_copy(update=metrics))
             matched.append(case)
         report = summarize(results)
@@ -274,8 +296,8 @@ def main(
             report,
             args.output_dir,
             name,
-            f"{args.split} · 离线重算 {source.name}",
-            matched,
+            f"{args.split} · 离线重算 {source.name} · top_k={report.context_k}",
+            None if report.overall_total else matched,
         )
         print(args.output_dir / f"{name}.md", args.output_dir / f"{name}.jsonl")
         return report
@@ -291,6 +313,7 @@ def main(
         settings.retrieval.use_version_filter = args.version_filter
         settings.retrieval.use_title_enrichment = args.title_enrichment
         settings.retrieval.use_bm25 = args.bm25
+        settings.retrieval.top_k = args.top_k
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = v0_pipeline(settings, retrieval_only=args.retrieval_only)
@@ -309,7 +332,7 @@ def main(
     )
     description = (
         f"{args.pipeline} · {args.split} · ACL={not args.no_acl} · Judge={judge is not None}"
-        f" · use_title_enrichment={args.title_enrichment} · use_bm25={args.bm25}"
+        f" · use_title_enrichment={args.title_enrichment} · use_bm25={args.bm25} · top_k={args.top_k}"
         f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
     )
     write_report(

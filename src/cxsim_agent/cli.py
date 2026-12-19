@@ -29,11 +29,15 @@ def main() -> None:
     for flag in ("version-filter", "title-enrichment", "bm25"):
         ask.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction)
     ask.add_argument("--show-trace", action="store_true")
+    ask.add_argument("--top-k", type=int, default=5)
     ask.add_argument("question")
     args = parser.parse_args()
+    if args.command == "ask" and args.top_k < 1:
+        parser.error("--top-k 必须 >= 1")
     try:
         settings = Settings()
         if args.command == "ask":
+            settings.retrieval.top_k = args.top_k
             for flag in ("version_filter", "title_enrichment", "bm25"):
                 value = getattr(args, flag)
                 if value is not None:

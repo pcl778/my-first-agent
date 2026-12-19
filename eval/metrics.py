@@ -94,6 +94,14 @@ def numeric_ok(expected: list[ExpectedNumeric], answer: str) -> bool:
     return True
 
 
+def is_retrieval_dependent(case: EvalCase) -> bool:
+    return case.turn_mode == "single" and case.expect_status == "answered"
+
+
+def prompt_tokens(traces: list[InternalTrace]) -> int:
+    return sum(t.token_usage.get("prompt_tokens", 0) for t in traces)
+
+
 def retrieval_metrics(
     case: EvalCase,
     trace: InternalTrace,
@@ -111,13 +119,22 @@ def retrieval_metrics(
     rank = next((i for i, key in enumerate(ranked, 1) if key in gold), None)
     docs = {chunks[key].meta.doc_id for key in ranked if key is not None}
     top5 = set(ranked[:5])
+    k = trace.config_snapshot.get("retrieval", {}).get("top_k", 5)
+    top_k = set(ranked[:k])
+    multi_hop = bool(gold) and len(case.expected_doc_ids) > 1
     return {
+        "retrieval_dependent": is_retrieval_dependent(case),
+        "context_k": k,
+        "recall_at_k": len(gold & top_k) / len(gold) if gold else None,
+        "theoretical_max_recall_at_k": min(k, len(gold)) / len(gold) if gold else None,
+        "missing_chunks_at_k": [
+            key for key in case.expected_chunk_ids if key not in top_k
+        ],
+        "multi_hop_chunk_complete_at_k": gold <= top_k if multi_hop else None,
         "recall_at_5": len(gold & top5) / len(gold) if gold else None,
         "theoretical_max_recall_at_5": min(5, len(gold)) / len(gold) if gold else None,
         "missing_chunks": [key for key in case.expected_chunk_ids if key not in top5],
-        "multi_hop_chunk_complete_at_5": gold <= top5
-        if gold and len(case.expected_doc_ids) > 1
-        else None,
+        "multi_hop_chunk_complete_at_5": gold <= top5 if multi_hop else None,
         "gold_chunk_ranks": {key: ranks.get(key) for key in case.expected_chunk_ids},
         "hit_at_1": rank == 1 if gold else None,
         "recall_at_3": len(gold.intersection(ranked[:3])) / len(gold) if gold else None,
@@ -146,6 +163,7 @@ def evaluate_case(
         responses=responses,
         traces=traces,
         **retrieval_metrics(case, trace, chunks, gold_chunk_ranks or {}),
+        prompt_tokens=prompt_tokens(traces),
         steps=sum(t.steps for t in traces),
         total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
         latency_ms=sum(t.latency_ms.get("total_ms", 0) for t in traces),
@@ -251,9 +269,28 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
 
     scores = [r.judge for r in results if r.judge]
     successes = sum(r.passed is True for r in results)
+    subset = [r for r in graded if r.retrieval_dependent]
+    failed_subset = [r.case_id for r in subset if not r.passed]
+    subset_passed = len(subset) - len(failed_subset)
     return EvalReport(
         results=results,
         buckets=buckets,
+        overall_passed=successes,
+        overall_total=len(graded),
+        overall_pass_rate=successes / len(graded) if graded else 0.0,
+        retrieval_subset_passed=subset_passed,
+        retrieval_subset_total=len(subset),
+        retrieval_subset_pass_rate=subset_passed / len(subset) if subset else None,
+        retrieval_subset_failed_case_ids=failed_subset,
+        retrieval_subset_cost_per_success=sum(r.total_tokens for r in subset)
+        / subset_passed
+        if subset_passed
+        else None,
+        context_k=results[0].context_k,
+        chunk_recall_at_k=avg("recall_at_k"),
+        multi_hop_chunk_recall_at_k=avg("recall_at_k", multi),
+        multi_hop_chunk_completeness_at_k=avg("multi_hop_chunk_complete_at_k"),
+        avg_prompt_tokens=avg("prompt_tokens"),
         hit_at_1=avg("hit_at_1"),
         recall_at_3=avg("recall_at_3"),
         chunk_recall_at_5=avg("recall_at_5"),

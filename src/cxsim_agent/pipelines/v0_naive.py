@@ -19,10 +19,11 @@ def run_v0(
     use_version_filter = settings.retrieval.use_version_filter
     use_bm25 = settings.retrieval.use_bm25
     acl_prefilter = settings.retrieval.acl_prefilter or use_version_filter or use_bm25
+    top_k = settings.retrieval.top_k
     hits, decisions = store.search(
         request.question,
         request.user,
-        top_k=5,
+        top_k=top_k,
         acl_prefilter=acl_prefilter,
         use_version_filter=use_version_filter,
         use_bm25=use_bm25,
@@ -65,7 +66,7 @@ def run_v0(
     snapshot = settings.safe_snapshot()
     snapshot["retrieval"].update(
         use_rerank=False,
-        top_k=5,
+        top_k=top_k,
         acl_prefilter=acl_prefilter,
         score_type="rrf" if use_bm25 else "cosine",
     )
@@ -75,7 +76,7 @@ def run_v0(
     )
     route = "v0_naive"
     if use_bm25:
-        route = "v1_3_hybrid"
+        route = "v1_3_hybrid" if top_k == 5 else "v1_4_top_k"
     elif use_version_filter:
         route = (
             "v1_2_title_enrichment"

@@ -5,6 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class RetrievalConfig(BaseModel):
+    top_k: int = Field(default=5, gt=0)
     acl_prefilter: bool = True
     use_bm25: bool = False
     use_rerank: bool = True
