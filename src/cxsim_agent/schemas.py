@@ -95,11 +95,12 @@ class InternalTrace(BaseModel):
     internal_reason: str = ""
     route_taken: str = ""
     llm_calls: int = 0
-    evidence_signals: dict[str, float | bool | None] = Field(default_factory=dict)
+    evidence_signals: dict[str, float | bool | str | None] = Field(default_factory=dict)
     retrieved_chunks: list[ChunkHit] = Field(default_factory=list)
     reranked_candidate_ids: list[str] = Field(default_factory=list)
     acl_decisions: list[AclDecision] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    node_trace: list[str] = Field(default_factory=list)
     steps: int = 0
     clarification_turns: int = 0
     token_usage: dict = Field(default_factory=dict)

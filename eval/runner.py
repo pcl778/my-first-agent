@@ -251,6 +251,36 @@ def v0_pipeline(
     return partial(run_v0, store=store, llm=llm, settings=settings), rank_all
 
 
+def v2_pipeline(
+    settings: Settings, retrieval_only: bool = False
+) -> tuple[PipelineFn, RankFn]:
+    from cxsim_agent.clients import OpenAICompatLLMClient, SiliconFlowEmbeddingClient
+    from cxsim_agent.pipelines.v2_graph import run_v2
+    from cxsim_agent.retrieval.vector_store import VectorStore
+
+    store = VectorStore(
+        SiliconFlowEmbeddingClient(settings),
+        settings.siliconflow_model_name,
+        use_title_enrichment=settings.retrieval.use_title_enrichment,
+    )
+    store.index_corpus(CORPUS)
+    if retrieval_only:
+        store.embed_question = lru_cache(maxsize=1)(store.embed_question)
+    llm = None if retrieval_only else OpenAICompatLLMClient(settings)
+
+    def rank_all(case: EvalCase) -> dict[str, int]:
+        hits = store.rank_all(
+            case.question,
+            case.user,
+            acl_prefilter=True,
+            use_version_filter=settings.retrieval.use_version_filter,
+            use_bm25=settings.retrieval.use_bm25,
+        )
+        return {chunk.chunk_id: i for i, (chunk, _) in enumerate(hits, 1)}
+
+    return partial(run_v2, store=store, llm=llm, settings=settings), rank_all
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -261,7 +291,7 @@ def main(
         description="V0 评测。真实管线使用 Embedding 与 LLM 服务。"
     )
     parser.add_argument("--split", choices=["dev", "heldout"], default="dev")
-    parser.add_argument("--pipeline", choices=["v0"], default="v0")
+    parser.add_argument("--pipeline", choices=["v0", "v2"], default="v0")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--no-acl", action="store_true", help="仅限本地模拟对照实验")
     group.add_argument(
@@ -294,6 +324,8 @@ def main(
         parser.error("--rerank 不支持 --no-acl")
     if args.rerank and args.rerank_candidates < args.top_k:
         parser.error("--rerank-candidates 不能小于 --top-k")
+    if args.pipeline == "v2" and (args.no_acl or args.rerank or args.citation_check):
+        parser.error("V2.0 不支持 --no-acl、--rerank 或 --citation-check")
     if args.no_acl and args.bm25:
         parser.error("--bm25 不支持 --no-acl")
     if args.acl_probe and not args.evidence_gate:
@@ -387,7 +419,11 @@ def main(
         settings.retrieval.rerank_candidates = args.rerank_candidates
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
-        pipeline, rank_all = v0_pipeline(settings, retrieval_only=args.retrieval_only)
+        pipeline, rank_all = (
+            v2_pipeline(settings, retrieval_only=args.retrieval_only)
+            if args.pipeline == "v2"
+            else v0_pipeline(settings, retrieval_only=args.retrieval_only)
+        )
     report = summarize(
         [
             run_case(

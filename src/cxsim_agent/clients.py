@@ -1,8 +1,9 @@
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import batched
 from math import isfinite
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -24,6 +25,33 @@ class LLMResult:
 class LLMClient(Protocol):
     def generate(self, prompt: str) -> LLMResult: ...
 
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+    raw_arguments: str
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    text: str
+    tool_calls: tuple[ToolCall, ...]
+    finish_reason: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    reasoning_tokens: int = 0
+
+
+class ChatLLMClient(Protocol):
+    def chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> ChatResult: ...
 
 @dataclass(frozen=True)
 class RerankResult:
@@ -139,3 +167,63 @@ class OpenAICompatLLMClient:
             usage["completion_tokens"],
             usage["total_tokens"],
         )
+
+    def _parse_chat_response(self, data: dict[str, Any]) -> ChatResult:
+        choice = data["choices"][0]
+        message = choice["message"]
+        usage = data["usage"]
+        details = usage.get("completion_tokens_details") or {}
+        tool_calls = []
+        for raw_call in message.get("tool_calls") or []:
+            function = raw_call.get("function") or {}
+            name = function.get("name", "")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Tool call 缺少合法函数名")
+            raw_arguments = function.get("arguments", "")
+            try:
+                arguments = json.loads(raw_arguments)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ValueError("Tool call arguments 不是合法 JSON") from exc
+            if not isinstance(arguments, dict):
+                raise ValueError("Tool call arguments 必须是 JSON object")  # noqa: TRY004
+            tool_calls.append(
+                ToolCall(
+                    id=raw_call.get("id", ""),
+                    name=name.strip(),
+                    arguments=arguments,
+                    raw_arguments=raw_arguments,
+                )
+            )
+        return ChatResult(
+            text=message.get("content") or "",
+            tool_calls=tuple(tool_calls),
+            finish_reason=choice.get("finish_reason") or "",
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+            total_tokens=usage.get("total_tokens", 0),
+            reasoning_tokens=details.get("reasoning_tokens", 0),
+        )
+
+    def chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> ChatResult:
+        s = self.settings
+        payload = {
+            "model": s.llm_model_name,
+            "messages": list(messages),
+            "temperature": 0,
+        }
+        if tools:
+            payload["tools"] = list(tools)
+            payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+        response = httpx.post(
+            s.llm_base_url.rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {s.llm_api_key.get_secret_value()}"},
+            json=payload,
+            timeout=90,
+        )
+        response.raise_for_status()
+        return self._parse_chat_response(response.json())

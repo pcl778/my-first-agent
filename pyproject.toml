@@ -10,6 +10,7 @@ dependencies = [
     "httpx>=0.28",
     "openai>=1.60",
     "chromadb>=1.0",
+    "langgraph>=0.4",
 ]
 
 [project.scripts]

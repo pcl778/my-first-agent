@@ -8,6 +8,7 @@ import httpx
 from .clients import OpenAICompatLLMClient, SiliconFlowEmbeddingClient
 from .config import Settings
 from .pipelines.v0_naive import run_v0
+from .pipelines.v2_graph import run_v2
 from .retrieval.vector_store import VectorStore
 from .schemas import QueryRequest, UserIdentity
 
@@ -18,6 +19,7 @@ def main() -> None:
     index = commands.add_parser("index")
     index.add_argument("--force", action="store_true")
     ask = commands.add_parser("ask")
+    ask.add_argument("--pipeline", choices=["v0", "v2"], default="v0")
     ask.add_argument(
         "--role",
         required=True,
@@ -49,6 +51,8 @@ def main() -> None:
             parser.error("证据门槛、越权探针或引用检查不能与 --no-acl 同时开启")
         if args.rerank and args.rerank_candidates < args.top_k:
             parser.error("--rerank-candidates 不能小于 --top-k")
+        if args.pipeline == "v2" and (args.no_acl or args.rerank or args.citation_check):
+            parser.error("V2.0 不支持 --no-acl、--rerank 或 --citation-check")
     try:
         settings = Settings()
         if args.command == "ask":
@@ -94,8 +98,10 @@ def main() -> None:
         groups = ["staff"] if args.role == "staff" else ["staff", args.role]
         user = UserIdentity(user_id=args.role, tenant_id="cxsim", groups=groups)
         request = QueryRequest(question=args.question, user=user, thread_id="cli")
-        response, trace = run_v0(
-            request, store, OpenAICompatLLMClient(settings), settings
+        response, trace = (
+            run_v2(request, store, OpenAICompatLLMClient(settings), settings)
+            if args.pipeline == "v2"
+            else run_v0(request, store, OpenAICompatLLMClient(settings), settings)
         )
         print(response.model_dump_json(indent=2))
         if args.show_trace:
@@ -108,6 +114,10 @@ def main() -> None:
                     "latency_ms",
                     "token_usage",
                     "llm_calls",
+                    "steps",
+                    "node_trace",
+                    "evidence_signals",
+                    "tool_calls",
                     "citation_retries",
                     "citation_downgraded",
                     "citation_errors",

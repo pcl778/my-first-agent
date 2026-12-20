@@ -37,9 +37,9 @@ class GenerationConfig(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    use_multi_step: bool = True
-    use_clarification: bool = True
-    use_calculator: bool = True
+    use_multi_step: bool = False
+    use_clarification: bool = False
+    use_calculator: bool = False
     max_steps: int = Field(default=5, gt=0)
     max_clarify_turns: int = Field(default=2, ge=0)
     token_budget: int = Field(default=12000, gt=0)
