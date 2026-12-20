@@ -246,6 +246,62 @@ class VectorStore:
         ]
         return added_hits, skipped_doc_ids
 
+    def search_subquery(
+        self,
+        sub_query: str,
+        *,
+        version_context: str,
+        user: UserIdentity,
+        top_k: int = 3,
+        use_version_filter: bool = False,
+        use_bm25: bool = False,
+        exclude_chunk_ids: set[str] | None = None,
+    ) -> list[tuple[DocumentChunk, float]]:
+        if not sub_query.strip() or top_k <= 0:
+            return []
+        allowed, _ = filter_authorized_chunks(self.chunks.values(), user)
+        valid_doc_ids = {chunk.meta.doc_id for chunk in allowed}
+        if use_version_filter:
+            candidate_docs = [doc for doc in self.docs if doc.doc_id in valid_doc_ids]
+            valid_doc_ids = {
+                doc.doc_id
+                for doc in select_effective_docs(
+                    candidate_docs, f"{version_context}\n{sub_query}"
+                )
+            }
+        excluded = exclude_chunk_ids or set()
+        eligible = [
+            chunk
+            for chunk in allowed
+            if chunk.meta.doc_id in valid_doc_ids and chunk.chunk_id not in excluded
+        ]
+        if not eligible:
+            return []
+        total_valid = sum(chunk.meta.doc_id in valid_doc_ids for chunk in allowed)
+        result = self.collection.query(
+            query_embeddings=self.embed_question(sub_query),
+            n_results=total_valid,
+            include=["distances"],
+            where={"doc_id": {"$in": sorted(valid_doc_ids)}},
+        )
+        eligible_ids = {chunk.chunk_id for chunk in eligible}
+        if use_bm25:
+            ordered = hybrid_rank(sub_query, result["ids"][0], self.lexical_index)
+            hits = [(self.chunks[key], score) for key, score in ordered if key in eligible_ids]
+        else:
+            hits = [
+                (self.chunks[key], max(0.0, 1.0 - distance))
+                for key, distance in zip(
+                    result["ids"][0], result["distances"][0], strict=True
+                )
+                if key in eligible_ids
+            ]
+        return [
+            (chunk, score)
+            for chunk, score in hits[:top_k]
+            if chunk.chunk_id not in excluded and user_can_access(user, chunk.meta)
+        ]
+
     def probe_denied(
         self,
         question: str,

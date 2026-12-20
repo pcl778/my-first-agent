@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from time import perf_counter
 from typing import Any, TypedDict
 from uuid import uuid4
@@ -48,11 +49,35 @@ class AgentState(TypedDict, total=False):
     audit_ms: float
     started_at: float
     response: PublicResponse
+    messages: list[dict[str, Any]]
+    pending_tool_calls: list[dict[str, Any]]
+    search_calls: int
+    seen_queries: list[str]
+    agent_added_chunks: int
     trace: InternalTrace
 
 
 def _trace(state: AgentState, name: str) -> list[str]:
     return [*state.get("node_trace", []), name]
+
+
+def _norm_query(query: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", query).casefold().split())
+
+
+SEARCH_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "search_knowledge",
+        "description": "仅当现有资料缺少回答所需的对照表、字典、条款或关联章节时调用。资料已充足或明显超出权限/资料范围时直接作答或标准拒答，不要无谓调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+}]
 
 
 def _prompt(request: QueryRequest, hits: list[tuple[DocumentChunk, float]]) -> str:
@@ -65,6 +90,34 @@ def _prompt(request: QueryRequest, hits: list[tuple[DocumentChunk, float]]) -> s
         f"资料不足时只回答“{REFUSAL}”，不要猜测或透露其他资料的存在。\n"
         f"资料：\n{context}\n问题：{request.question}"
     )
+
+
+def _agent_tool_prompt(request: QueryRequest, hits: list[tuple[DocumentChunk, float]]) -> str:
+    return _prompt(request, hits) + "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索。"
+
+
+def _usage(state: AgentState, usage: Any, reasoning_tokens: int, started: float) -> dict[str, Any]:
+    return {
+        "steps": state.get("steps", 0) + 1,
+        "llm_calls": state.get("llm_calls", 0) + 1,
+        "prompt_tokens": state.get("prompt_tokens", 0) + usage.prompt_tokens,
+        "completion_tokens": state.get("completion_tokens", 0) + usage.completion_tokens,
+        "total_tokens": state.get("total_tokens", 0) + usage.total_tokens,
+        "reasoning_tokens": state.get("reasoning_tokens", 0) + reasoning_tokens,
+        "generation_ms": state.get("generation_ms", 0.0) + (perf_counter() - started) * 1000,
+        "node_trace": _trace(state, "agent_step"),
+    }
+
+
+def _citations(request: QueryRequest, hits: list[tuple[DocumentChunk, float]], text: str) -> list[Citation]:
+    refs = sorted({int(ref) for ref in re.findall(r"\[(\d+)\]", text)})
+    return [
+        Citation(ref_id=i, doc_id=chunk.meta.doc_id, title=chunk.meta.title,
+                 version=chunk.meta.version, section=chunk.section, location=chunk.location,
+                 quote=chunk.text.strip())
+        for i, (chunk, _) in enumerate(hits, 1)
+        if i in refs and user_can_access(request.user, chunk.meta)
+    ]
 
 
 def build_v2_graph(
@@ -182,11 +235,12 @@ def build_v2_graph(
 
 
     def gate_route(state: AgentState) -> str:
+        agent_tool = settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
         if llm is None:
-            return "expand_references" if settings.agent.use_multi_step else "finalize"
+            return "finalize" if agent_tool else ("expand_references" if settings.agent.use_multi_step else "finalize")
         if not state["evidence_signals"].get("gate_allow"):
             return "post_reject_audit"
-        return "expand_references" if settings.agent.use_multi_step else "agent_step"
+        return "agent_step" if agent_tool or not settings.agent.use_multi_step else "expand_references"
 
     def expand_route(state: AgentState) -> str:
         return "agent_step" if llm is not None else "finalize"
@@ -197,95 +251,148 @@ def build_v2_graph(
             or state.get("total_tokens", 0) >= settings.agent.token_budget
         ):
             return {
-                "status": "rejected",
-                "answer_text": REFUSAL,
-                "citations": [],
+                "status": "rejected", "answer_text": REFUSAL, "citations": [],
                 "internal_reason": "budget_exceeded",
-                "evidence_signals": {
-                    **state.get("evidence_signals", {}),
-                    "probe_source": "none",
-                },
+                "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"},
                 "node_trace": _trace(state, "agent_step"),
             }
         started = perf_counter()
         request, hits = state["request"], state.get("hits", [])
+        agent_tool = settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
+        if agent_tool:
+            messages = list(state.get("messages", []))
+            signals = dict(state.get("evidence_signals", {}))
+            signals.setdefault("initial_context_chunks", len(hits))
+            if not messages:
+                messages = [{"role": "user", "content": _agent_tool_prompt(request, hits)}]
+            max_ctx = max(settings.retrieval.top_k, settings.agent.max_context_chunks)
+            can_search = (
+                state.get("search_calls", 0) < settings.agent.max_search_calls
+                and len(hits) < max_ctx
+                and state.get("steps", 0) + 1 < settings.agent.max_steps
+            )
+            if hasattr(llm, "chat"):
+                result = llm.chat(
+                    messages,
+                    tools=SEARCH_TOOLS if can_search else None,
+                    tool_choice="auto" if can_search else None,
+                )
+                text, usage, reasoning_tokens = result.text.strip(), result, result.reasoning_tokens
+            else:
+                result = llm.generate(messages[-1]["content"])
+                text, usage, reasoning_tokens = result.text.strip(), result, 0
+            common = _usage(state, usage, reasoning_tokens, started)
+            if common["total_tokens"] > settings.agent.token_budget:
+                return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
+                        "internal_reason": "budget_exceeded",
+                        "evidence_signals": {**signals, "probe_source": "none"}}
+            if getattr(result, "tool_calls", ()) and can_search:
+                calls = [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
+                    for tc in result.tool_calls
+                ]
+                messages.append({
+                    "role": "assistant", "content": result.text,
+                    "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.raw_arguments}} for tc in result.tool_calls],
+                })
+                return {**common, "messages": messages, "pending_tool_calls": calls,
+                        "evidence_signals": signals}
+            signals.update(final_context_chunks=len(hits),
+                       agent_search_calls=state.get("search_calls", 0), agent_added_chunks=state.get("agent_added_chunks", 0),
+                       probe_source="llm_rejected" if text == REFUSAL else "none")
+            if text == REFUSAL:
+                return {**common, "messages": messages, "status": "rejected", "answer_text": REFUSAL,
+                        "citations": [], "internal_reason": "", "evidence_signals": signals}
+            citations = _citations(request, hits, text)
+            return {**common, "messages": messages, "status": "answered", "answer_text": text,
+                    "citations": citations, "internal_reason": "", "evidence_signals": signals}
+
         prompt = _prompt(request, hits)
         if hasattr(llm, "chat"):
             result = llm.chat([{"role": "user", "content": prompt}])
-            text = result.text.strip()
-            usage = result
-            reasoning_tokens = result.reasoning_tokens
+            text, usage, reasoning_tokens = result.text.strip(), result, result.reasoning_tokens
         else:
             result = llm.generate(prompt)
-            text = result.text.strip()
-            usage = result
-            reasoning_tokens = 0
-        prompt_tokens = state.get("prompt_tokens", 0) + usage.prompt_tokens
-        completion_tokens = state.get("completion_tokens", 0) + usage.completion_tokens
-        total_tokens = state.get("total_tokens", 0) + usage.total_tokens
-        common = {
-            "steps": state.get("steps", 0) + 1,
-            "llm_calls": state.get("llm_calls", 0) + 1,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "reasoning_tokens": state.get("reasoning_tokens", 0) + reasoning_tokens,
-            "generation_ms": state.get("generation_ms", 0.0)
-            + (perf_counter() - started) * 1000,
-            "node_trace": _trace(state, "agent_step"),
-        }
-        if total_tokens > settings.agent.token_budget:
-            return {
-                **common,
-                "status": "rejected",
-                "answer_text": REFUSAL,
-                "citations": [],
-                "internal_reason": "budget_exceeded",
-                "evidence_signals": {
-                    **state.get("evidence_signals", {}),
-                    "probe_source": "none",
-                },
-            }
+            text, usage, reasoning_tokens = result.text.strip(), result, 0
+        common = _usage(state, usage, reasoning_tokens, started)
+        if common["total_tokens"] > settings.agent.token_budget:
+            return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
+                    "internal_reason": "budget_exceeded",
+                    "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"}}
         if text == REFUSAL:
-            return {
-                **common,
-                "status": "rejected",
-                "answer_text": REFUSAL,
-                "citations": [],
-                "internal_reason": "",
-                "evidence_signals": {
-                    **state.get("evidence_signals", {}),
-                    "probe_source": "llm_rejected",
-                },
-            }
-        refs = set(re.findall(r"\[(\d+)\]", text))
-        citations = []
-        for i, (chunk, _) in enumerate(hits, 1):
-            if str(i) in refs and user_can_access(request.user, chunk.meta):
-                citations.append(
-                    Citation(
-                        ref_id=i,
-                        doc_id=chunk.meta.doc_id,
-                        title=chunk.meta.title,
-                        version=chunk.meta.version,
-                        section=chunk.section,
-                        location=chunk.location,
-                        quote=chunk.text.strip(),
+            return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
+                    "internal_reason": "", "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "llm_rejected"}}
+        return {**common, "status": "answered", "answer_text": text,
+                "citations": _citations(request, hits, text), "internal_reason": "",
+                "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"}}
+
+    def tool_exec(state: AgentState) -> dict[str, Any]:
+        started = perf_counter()
+        request = state["request"]
+        hits = list(state.get("hits", []))
+        seen = list(state.get("seen_queries", [])) or [_norm_query(request.question)]
+        records = list(state.get("tool_calls", []))
+        messages = list(state.get("messages", []))
+        search_calls = state.get("search_calls", 0)
+        added_total = state.get("agent_added_chunks", 0)
+        for call in state.get("pending_tool_calls", []):
+            name, arguments = call.get("name", ""), call.get("arguments", {})
+            query = arguments.get("query") if isinstance(arguments, dict) else None
+            rejected, reason, added = False, "", []
+            if name != "search_knowledge":
+                rejected, reason = True, "unknown_tool"
+            elif not isinstance(query, str) or not query.strip():
+                rejected, reason = True, "empty_query"
+            elif _norm_query(query) in seen:
+                rejected, reason = True, "duplicate_query"
+            elif search_calls >= settings.agent.max_search_calls:
+                rejected, reason = True, "search_limit_reached"
+            else:
+                budget_left = max(0, max(settings.retrieval.top_k, settings.agent.max_context_chunks) - len(hits))
+                if budget_left <= 0:
+                    rejected, reason = True, "context_budget_full"
+                else:
+                    added = store.search_subquery(
+                        query, version_context=request.question, user=request.user,
+                        top_k=min(settings.agent.subquery_top_k, budget_left),
+                        use_version_filter=settings.retrieval.use_version_filter,
+                        use_bm25=settings.retrieval.use_bm25,
+                        exclude_chunk_ids={chunk.chunk_id for chunk, _ in hits},
                     )
+                    added = [(c, score) for c, score in added if user_can_access(request.user, c.meta)]
+                    hits.extend(added)
+                    search_calls += 1
+                    seen.append(_norm_query(query))
+                    added_total += len(added)
+            ids = [chunk.chunk_id for chunk, _ in added]
+            records.append(ToolCallRecord(tool_name=name, arguments=arguments if isinstance(arguments, dict) else {},
+                result={"call_index": search_calls, "added_chunk_ids": ids, "rejected": rejected,
+                        "reason": reason, "final_context_chunks": len(hits)}))
+            if rejected:
+                content = f"已拦截该检索请求（{reason}），未返回资料。"
+            elif added:
+                content = "新增授权资料：\n" + "\n\n".join(
+                    f"[{len(hits) - len(added) + i}] {chunk.meta.title} · {chunk.section}\n{chunk.text}"
+                    for i, (chunk, _) in enumerate(added, 1)
                 )
-        return {
-            **common,
-            "status": "answered",
-            "answer_text": text,
-            "citations": citations,
-            "internal_reason": "",
-            "evidence_signals": {
-                **state.get("evidence_signals", {}),
-                "probe_source": "none",
-            },
+            else:
+                content = "检索完成，未找到新的授权资料。"
+            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": name, "content": content})
+        signals = {
+            **state.get("evidence_signals", {}),
+            "final_context_chunks": len(hits),
+            "agent_search_calls": search_calls,
+            "agent_added_chunks": added_total,
         }
+        return {"hits": hits, "tool_calls": records, "messages": messages, "pending_tool_calls": [],
+                "search_calls": search_calls, "seen_queries": seen, "agent_added_chunks": added_total,
+                "evidence_signals": signals,
+                "retrieval_ms": state.get("retrieval_ms", 0.0) + (perf_counter() - started) * 1000,
+                "node_trace": _trace(state, "tool_exec")}
 
     def agent_route(state: AgentState) -> str:
+        if state.get("pending_tool_calls"):
+            return "tool_exec"
         if state.get("internal_reason") == "" and state.get("status") == "rejected":
             return "post_reject_audit"
         return "finalize"
@@ -349,6 +456,8 @@ def build_v2_graph(
             use_multi_step=settings.agent.use_multi_step,
             multi_step_mode=settings.agent.multi_step_mode,
             max_context_chunks=settings.agent.max_context_chunks,
+            max_search_calls=settings.agent.max_search_calls,
+            subquery_top_k=settings.agent.subquery_top_k,
             citation_hop_scan_top_n=settings.agent.citation_hop_scan_top_n,
             use_clarification=False,
             use_calculator=False,
@@ -367,9 +476,9 @@ def build_v2_graph(
             config_snapshot=snapshot,
             internal_reason=state.get("internal_reason", ""),
             route_taken=(
-                "v2_1_a_citation_hop"
-                if settings.agent.use_multi_step
-                else "v2_0_graph"
+                "v2_1_b_agent_tool"
+                if settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
+                else "v2_1_a_citation_hop" if settings.agent.use_multi_step else "v2_0_graph"
             ),
             llm_calls=state.get("llm_calls", 0),
             evidence_signals=state.get("evidence_signals", {}),
@@ -403,6 +512,7 @@ def build_v2_graph(
     graph.add_node("evidence_gate", evidence_gate)
     graph.add_node("expand_references", expand_references)
     graph.add_node("agent_step", agent_step)
+    graph.add_node("tool_exec", tool_exec)
     graph.add_node("post_reject_audit", post_reject_audit)
     graph.add_node("finalize", finalize)
     graph.add_edge(START, "retrieve")
@@ -410,6 +520,7 @@ def build_v2_graph(
     graph.add_conditional_edges("evidence_gate", gate_route)
     graph.add_conditional_edges("expand_references", expand_route)
     graph.add_conditional_edges("agent_step", agent_route)
+    graph.add_edge("tool_exec", "agent_step")
     graph.add_edge("post_reject_audit", "finalize")
     graph.add_edge("finalize", END)
     return graph.compile()
@@ -432,6 +543,11 @@ def run_v2(
         reasoning_tokens=0,
         node_trace=[],
         tool_calls=[],
+        messages=[],
+        pending_tool_calls=[],
+        search_calls=0,
+        seen_queries=[_norm_query(request.question)],
+        agent_added_chunks=0,
         status="rejected",
         answer_text=REFUSAL if llm is not None else "",
         citations=[],

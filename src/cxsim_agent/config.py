@@ -38,7 +38,7 @@ class GenerationConfig(BaseModel):
 
 class AgentConfig(BaseModel):
     use_multi_step: bool = False
-    multi_step_mode: Literal["citation_hop"] = "citation_hop"
+    multi_step_mode: Literal["citation_hop", "agent_tool"] = "citation_hop"
     use_clarification: bool = False
     use_calculator: bool = False
     max_steps: int = Field(default=5, gt=0)
@@ -46,6 +46,8 @@ class AgentConfig(BaseModel):
     token_budget: int = Field(default=12000, gt=0)
     max_context_chunks: int = Field(default=10, gt=0)
     citation_hop_scan_top_n: int = Field(default=3, ge=1, le=10)
+    max_search_calls: int = Field(default=2, ge=1, le=5)
+    subquery_top_k: int = Field(default=3, ge=1, le=6)
 
 
 class Settings(BaseSettings):

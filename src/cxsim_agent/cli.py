@@ -39,7 +39,8 @@ def main() -> None:
     ask.add_argument("--show-trace", action="store_true")
     ask.add_argument("--top-k", type=int, default=5)
     ask.add_argument("--multi-step", action="store_true")
-    ask.add_argument("--multi-step-mode", choices=["citation_hop"], default="citation_hop")
+    ask.add_argument("--multi-step-mode", choices=["citation_hop", "agent_tool"], default="citation_hop")
+    ask.add_argument("--max-search-calls", type=int, default=2)
     ask.add_argument("--max-context-chunks", type=int, default=10)
     ask.add_argument("question")
     args = parser.parse_args()
@@ -48,6 +49,8 @@ def main() -> None:
     if args.command == "ask":
         if args.max_context_chunks < 1:
             parser.error("--max-context-chunks 必须 >= 1")
+        if args.max_search_calls < 1 or args.max_search_calls > 5:
+            parser.error("--max-search-calls 必须在 1 到 5 之间")
         if args.multi_step and args.pipeline != "v2":
             parser.error("--multi-step 只能配合 --pipeline v2")
         if args.multi_step and args.max_context_chunks < args.top_k:
@@ -78,6 +81,7 @@ def main() -> None:
             settings.agent.use_multi_step = args.multi_step
             settings.agent.multi_step_mode = args.multi_step_mode
             settings.agent.max_context_chunks = args.max_context_chunks
+            settings.agent.max_search_calls = args.max_search_calls
             if args.no_acl and (
                 settings.retrieval.use_bm25
                 or settings.retrieval.use_version_filter

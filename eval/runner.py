@@ -320,7 +320,8 @@ def main(
     parser.add_argument("--rerank-candidates", type=int, default=10)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--multi-step", action="store_true")
-    parser.add_argument("--multi-step-mode", choices=["citation_hop"], default="citation_hop")
+    parser.add_argument("--multi-step-mode", choices=["citation_hop", "agent_tool"], default="citation_hop")
+    parser.add_argument("--max-search-calls", type=int, default=2)
     parser.add_argument("--max-context-chunks", type=int, default=10)
     parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算指标")
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
@@ -331,6 +332,8 @@ def main(
         parser.error("--top-k 必须 >= 1")
     if args.max_context_chunks < 1:
         parser.error("--max-context-chunks 必须 >= 1")
+    if args.max_search_calls < 1 or args.max_search_calls > 5:
+        parser.error("--max-search-calls 必须在 1 到 5 之间")
     if args.multi_step and args.pipeline != "v2":
         parser.error("--multi-step 只能配合 --pipeline v2")
     if args.multi_step and args.max_context_chunks < args.top_k:
@@ -438,6 +441,7 @@ def main(
         settings.agent.use_multi_step = args.multi_step
         settings.agent.multi_step_mode = args.multi_step_mode
         settings.agent.max_context_chunks = args.max_context_chunks
+        settings.agent.max_search_calls = args.max_search_calls
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = (
@@ -467,6 +471,7 @@ def main(
         f" · use_citation_check={args.citation_check} · citation_mode={args.citation_mode}"
         f" · use_multi_step={args.multi_step} · multi_step_mode={args.multi_step_mode}"
         f" · max_context_chunks={args.max_context_chunks}"
+        f" · max_search_calls={args.max_search_calls}"
     )
     write_report(
         report,
