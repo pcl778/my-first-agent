@@ -46,7 +46,7 @@
 
 - **当前决策**　保留 V2.3-A 的状态机设计，进入 V2.3-B SQLite 多轮恢复。验收重点是跨轮已知槽位保留、重复追问率、非法输入恢复、线程隔离和重启恢复。V3 Router 仍需解决控制工具 Schema 对简单问题的固定成本。
 
-- **原始报告**　`eval/reports/v2_3_a_clarification_k6_dev_e2e.md` 及对应 JSONL；本轮代码与报告尚未提交。
+- **原始报告**　`eval/reports/v2_3_a_clarification_k6_dev_e2e.md` 及对应 JSONL；离线测试 261/261（含 V2.3-A 专项 14 项），本轮代码与报告随 V2.3-A 提交落盘。
 
 ## V2.2 Dev 实验｜计算器精度满分，但工具 Schema 成本暴露
 

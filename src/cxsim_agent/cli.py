@@ -42,6 +42,7 @@ def main() -> None:
     ask.add_argument("--multi-step-mode", choices=["citation_hop", "agent_tool"], default="citation_hop")
     ask.add_argument("--max-search-calls", type=int, default=2)
     ask.add_argument("--calculator", action="store_true")
+    ask.add_argument("--clarification", action="store_true")
     ask.add_argument("--max-calc-calls", type=int, default=2)
     ask.add_argument("--max-context-chunks", type=int, default=10)
     ask.add_argument("question")
@@ -57,6 +58,8 @@ def main() -> None:
             parser.error("--max-calc-calls 必须在 1 到 5 之间")
         if args.calculator and args.pipeline != "v2":
             parser.error("--calculator 只能配合 --pipeline v2")
+        if args.clarification and args.pipeline != "v2":
+            parser.error("--clarification 只能配合 --pipeline v2")
         if args.multi_step and args.pipeline != "v2":
             parser.error("--multi-step 只能配合 --pipeline v2")
         if args.multi_step and args.max_context_chunks < args.top_k:
@@ -89,6 +92,7 @@ def main() -> None:
             settings.agent.max_context_chunks = args.max_context_chunks
             settings.agent.max_search_calls = args.max_search_calls
             settings.agent.use_calculator = args.calculator
+            settings.agent.use_clarification = args.clarification
             settings.agent.max_calc_calls = args.max_calc_calls
             if args.no_acl and (
                 settings.retrieval.use_bm25
@@ -139,6 +143,7 @@ def main() -> None:
                     "token_usage",
                     "llm_calls",
                     "steps",
+                    "clarification_turns",
                     "node_trace",
                     "evidence_signals",
                     "tool_calls",

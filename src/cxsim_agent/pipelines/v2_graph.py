@@ -22,6 +22,13 @@ from ..schemas import (
     ToolCallRecord,
 )
 from ..tools.calculator import CalculatorError, evaluate_batch
+from ..tools.clarification import (
+    CLARIFY_TOOLS,
+    ESCALATE_TOOLS,
+    ClarificationError,
+    validate_clarification_args,
+    validate_escalation_args,
+)
 from .v0_naive import REFUSAL
 
 
@@ -58,6 +65,10 @@ class AgentState(TypedDict, total=False):
     calc_calls: int
     seen_calcs: list[str]
     agent_added_chunks: int
+    missing_slots: list[str]
+    clarification_turns: int
+    asked_slots: list[str]
+    terminal_ready: bool
     trace: InternalTrace
 
 
@@ -307,7 +318,7 @@ def build_v2_graph(
         agent_mode = (
             settings.agent.use_multi_step
             and settings.agent.multi_step_mode == "agent_tool"
-        ) or settings.agent.use_calculator
+        ) or settings.agent.use_calculator or settings.agent.use_clarification
         if agent_mode:
             messages = list(state.get("messages", []))
             signals = dict(state.get("evidence_signals", {}))
@@ -325,11 +336,20 @@ def build_v2_graph(
                 and state.get("calc_calls", 0) < settings.agent.max_calc_calls
                 and state.get("steps", 0) + 1 < settings.agent.max_steps
             )
+            can_clarify = (
+                settings.agent.use_clarification
+                and state.get("clarification_turns", 0) < settings.agent.max_clarify_turns
+            )
+            can_escalate = settings.agent.use_clarification
             active_tools = []
             if can_search:
                 active_tools.extend(SEARCH_TOOLS)
             if can_calculate:
                 active_tools.extend(CALC_TOOLS)
+            if can_clarify:
+                active_tools.extend(CLARIFY_TOOLS)
+            if can_escalate:
+                active_tools.extend(ESCALATE_TOOLS)
             if not messages:
                 prompt = _prompt(request, hits)
                 if can_search and can_calculate:
@@ -338,7 +358,10 @@ def build_v2_graph(
                     prompt += "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索。"
                 elif can_calculate:
                     prompt += "\n涉及比例、折让、封顶、报销或合计等数值运算时，请调用 calculate（可一次批量传入多项 items）获取精确十进制结果；纯概念、条款、权限或无需运算的问题请直接作答或拒答，不要调用计算器。"
+                if settings.agent.use_clarification:
+                    prompt += "\n条件齐全直接回答；制度明确缺少必要参数或用户输入参数非法需核对时调用 request_clarification，先给出已确定结论并附 [n]；输入非法且制度要求不出金额时不要写任何金额数字，也不要复述单价金额。仅当制度原文明确要求转人工核定/处理时调用 escalate_to_human。知识库未收录或无权访问的资料仍只回复标准拒答文本，不要误追问或误转人工。"
                 messages = [{"role": "user", "content": prompt}]
+
             if hasattr(llm, "chat"):
                 result = llm.chat(
                     messages,
@@ -391,6 +414,24 @@ def build_v2_graph(
             return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
                     "internal_reason": "budget_exceeded",
                     "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"}}
+        if getattr(result, "tool_calls", ()):
+            messages = list(state.get("messages", [])) or [{"role": "user", "content": prompt}]
+            messages.append({
+                "role": "assistant", "content": result.text,
+                "tool_calls": [{
+                    "id": tc.id, "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.raw_arguments},
+                } for tc in result.tool_calls],
+            })
+            return {
+                **common,
+                "messages": messages,
+                "pending_tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments,
+                     "raw_arguments": tc.raw_arguments}
+                    for tc in result.tool_calls
+                ],
+            }
         if text == REFUSAL:
             return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
                     "internal_reason": "", "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "llm_rejected"}}
@@ -409,6 +450,7 @@ def build_v2_graph(
         search_calls = state.get("search_calls", 0)
         calc_calls = state.get("calc_calls", 0)
         added_total = state.get("agent_added_chunks", 0)
+        terminal_update: dict[str, Any] = {}
         for call in state.get("pending_tool_calls", []):
             name, arguments = call.get("name", ""), call.get("arguments", {})
             arguments = arguments if isinstance(arguments, dict) else {}
@@ -480,12 +522,65 @@ def build_v2_graph(
                                       "reason": reason, "precision": 28, "rounding": "ROUND_HALF_UP"}
                     if not content.startswith("计算请求无效"):
                         content = f"已拦截该计算请求（{reason}），未返回结果。"
+            elif name == "request_clarification":
+                if not settings.agent.use_clarification:
+                    rejected, reason = True, "unknown_tool"
+                elif state.get("clarification_turns", 0) >= settings.agent.max_clarify_turns:
+                    rejected, reason = True, "clarify_limit_reached"
+                else:
+                    try:
+                        slots, message = validate_clarification_args(
+                            arguments, asked_slots=state.get("asked_slots", [])
+                        )
+                    except ClarificationError as exc:
+                        rejected, reason = True, "invalid_clarification"
+                        content = str(exc)
+                    else:
+                        citations = _citations(request, hits, message)
+                        result_payload = {"rejected": False, "reason": "", "missing_slots": slots}
+                        content = "追问已收口。"
+                        terminal_update = {
+                            "status": "need_clarification", "answer_text": message,
+                            "citations": citations, "missing_slots": slots,
+                            "internal_reason": "need_clarification",
+                            "clarification_turns": state.get("clarification_turns", 0) + 1,
+                            "asked_slots": list(dict.fromkeys([*state.get("asked_slots", []), *slots])),
+                            "terminal_ready": True,
+                        }
+                if rejected:
+                    result_payload = {"rejected": True, "reason": reason, "missing_slots": []}
+                    if not content:
+                        content = f"已拦截该追问请求（{reason}），请修正后重试。"
+            elif name == "escalate_to_human":
+                if not settings.agent.use_clarification:
+                    rejected, reason = True, "unknown_tool"
+                else:
+                    try:
+                        reason_text, message = validate_escalation_args(arguments)
+                    except ClarificationError as exc:
+                        rejected, reason = True, "invalid_escalation"
+                        content = str(exc)
+                    else:
+                        citations = _citations(request, hits, message)
+                        result_payload = {"rejected": False, "reason": reason_text}
+                        content = "转人工已收口。"
+                        terminal_update = {
+                            "status": "escalated", "answer_text": message,
+                            "citations": citations, "missing_slots": [],
+                            "internal_reason": "escalated", "terminal_ready": True,
+                        }
+                if rejected:
+                    result_payload = {"rejected": True, "reason": reason}
+                    if not content:
+                        content = f"已拦截该转人工请求（{reason}），请修正后重试。"
             else:
                 rejected, reason = True, "unknown_tool"
                 result_payload = {"rejected": True, "reason": reason}
                 content = f"已拦截该工具请求（{reason}）。"
             records.append(ToolCallRecord(tool_name=name, arguments=arguments, result=result_payload))
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": name, "content": content})
+            if terminal_update:
+                break
         signals = {
             **state.get("evidence_signals", {}),
             "final_context_chunks": len(hits),
@@ -496,6 +591,7 @@ def build_v2_graph(
         return {"hits": hits, "tool_calls": records, "messages": messages, "pending_tool_calls": [],
                 "search_calls": search_calls, "seen_queries": seen, "calc_calls": calc_calls,
                 "seen_calcs": seen_calcs, "agent_added_chunks": added_total,
+                **terminal_update,
                 "evidence_signals": signals,
                 "retrieval_ms": state.get("retrieval_ms", 0.0) + (perf_counter() - started) * 1000,
                 "node_trace": _trace(state, "tool_exec")}
@@ -506,6 +602,9 @@ def build_v2_graph(
         if state.get("internal_reason") == "" and state.get("status") == "rejected":
             return "post_reject_audit"
         return "finalize"
+
+    def tool_route(state: AgentState) -> str:
+        return "finalize" if state.get("terminal_ready") else "agent_step"
 
     def post_reject_audit(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
@@ -570,7 +669,8 @@ def build_v2_graph(
             max_calc_calls=settings.agent.max_calc_calls,
             subquery_top_k=settings.agent.subquery_top_k,
             citation_hop_scan_top_n=settings.agent.citation_hop_scan_top_n,
-            use_clarification=False,
+            use_clarification=settings.agent.use_clarification,
+            max_clarify_turns=settings.agent.max_clarify_turns,
             use_calculator=settings.agent.use_calculator,
         )
         elapsed = (perf_counter() - state["started_at"]) * 1000
@@ -579,6 +679,7 @@ def build_v2_graph(
             status=state.get("status", "rejected"),
             answer_text=state.get("answer_text", ""),
             citations=state.get("citations", []),
+            missing_slots=state.get("missing_slots", []),
         )
         trace = InternalTrace(
             request_id=state["request_id"],
@@ -587,6 +688,7 @@ def build_v2_graph(
             config_snapshot=snapshot,
             internal_reason=state.get("internal_reason", ""),
             route_taken=(
+                "v2_3_a_clarification" if settings.agent.use_clarification else
                 "v2_2_calculator" if settings.agent.use_calculator else
                 "v2_1_b_agent_tool"
                 if settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
@@ -601,6 +703,7 @@ def build_v2_graph(
             acl_decisions=state.get("acl_decisions", []),
             tool_calls=state.get("tool_calls", []),
             steps=state.get("steps", 0),
+            clarification_turns=state.get("clarification_turns", 0),
             node_trace=_trace(state, "finalize"),
             token_usage={
                 "rerank_input_tokens": 0,
@@ -632,7 +735,7 @@ def build_v2_graph(
     graph.add_conditional_edges("evidence_gate", gate_route)
     graph.add_conditional_edges("expand_references", expand_route)
     graph.add_conditional_edges("agent_step", agent_route)
-    graph.add_edge("tool_exec", "agent_step")
+    graph.add_conditional_edges("tool_exec", tool_route)
     graph.add_edge("post_reject_audit", "finalize")
     graph.add_edge("finalize", END)
     return graph.compile()
@@ -670,6 +773,10 @@ def run_v2(
         generation_ms=0.0,
         audit_ms=0.0,
         started_at=perf_counter(),
+        missing_slots=[],
+        clarification_turns=0,
+        asked_slots=[],
+        terminal_ready=False,
     )
     result = build_v2_graph(store, llm, settings).invoke(state)
     return result["response"], result["trace"]

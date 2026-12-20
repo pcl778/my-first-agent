@@ -323,6 +323,7 @@ def main(
     parser.add_argument("--multi-step-mode", choices=["citation_hop", "agent_tool"], default="citation_hop")
     parser.add_argument("--max-search-calls", type=int, default=2)
     parser.add_argument("--calculator", action="store_true")
+    parser.add_argument("--clarification", action="store_true")
     parser.add_argument("--max-calc-calls", type=int, default=2)
     parser.add_argument("--max-context-chunks", type=int, default=10)
     parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算指标")
@@ -340,6 +341,8 @@ def main(
         parser.error("--max-calc-calls 必须在 1 到 5 之间")
     if args.calculator and args.pipeline != "v2":
         parser.error("--calculator 只能配合 --pipeline v2")
+    if args.clarification and args.pipeline != "v2":
+        parser.error("--clarification 只能配合 --pipeline v2")
     if args.multi_step and args.pipeline != "v2":
         parser.error("--multi-step 只能配合 --pipeline v2")
     if args.multi_step and args.max_context_chunks < args.top_k:
@@ -449,6 +452,7 @@ def main(
         settings.agent.max_context_chunks = args.max_context_chunks
         settings.agent.max_search_calls = args.max_search_calls
         settings.agent.use_calculator = args.calculator
+        settings.agent.use_clarification = args.clarification
         settings.agent.max_calc_calls = args.max_calc_calls
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
@@ -481,6 +485,7 @@ def main(
         f" · max_context_chunks={args.max_context_chunks}"
         f" · max_search_calls={args.max_search_calls}"
         f" · use_calculator={args.calculator} · max_calc_calls={args.max_calc_calls}"
+        f" · use_clarification={args.clarification}"
     )
     write_report(
         report,
