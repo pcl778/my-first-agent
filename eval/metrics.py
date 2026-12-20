@@ -173,6 +173,10 @@ def evaluate_case(
         traces=traces,
         **retrieval_metrics(case, trace, chunks, gold_chunk_ranks or {}),
         prompt_tokens=prompt_tokens(traces),
+        llm_calls=sum(t.llm_calls for t in traces),
+        false_refusal=None,
+        gate_false_block=None,
+        non_acl_false_positive=None,
         **rerank_metrics(traces),
         steps=sum(t.steps for t in traces),
         total_tokens=sum(t.token_usage.get("total_tokens", 0) for t in traces),
@@ -248,6 +252,19 @@ def evaluate_case(
     result.status_ok = status
     result.citation_valid = valid
     result.numeric_ok = numeric
+    result.false_refusal = (
+        response.status == "rejected" if case.expect_status != "rejected" else None
+    )
+    result.gate_false_block = (
+        trace.evidence_signals.get("gate_allow") is False
+        if case.expect_status != "rejected"
+        else None
+    )
+    result.non_acl_false_positive = (
+        trace.internal_reason == "acl_denied"
+        if case.expect_internal_reason != "acl_denied"
+        else None
+    )
     result.judge = score
     result.route_ok = (
         trace.route_taken == case.expected_route if case.expected_route else None
@@ -282,12 +299,33 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
     subset = [r for r in graded if r.retrieval_dependent]
     failed_subset = [r.case_id for r in subset if not r.passed]
     subset_passed = len(subset) - len(failed_subset)
+    non_acl_cases = [
+        r for r in results if r.non_acl_false_positive is not None
+    ]
+    false_refusal_cases = [r for r in results if r.false_refusal is not None]
+    gate_cases = [r for r in results if r.gate_false_block is not None]
     return EvalReport(
         results=results,
         buckets=buckets,
         overall_passed=successes,
         overall_total=len(graded),
         overall_pass_rate=successes / len(graded) if graded else 0.0,
+        total_llm_calls=sum(r.llm_calls for r in results),
+        false_refusal_rate=(
+            sum(r.false_refusal for r in false_refusal_cases) / len(false_refusal_cases)
+            if false_refusal_cases
+            else None
+        ),
+        gate_false_block_rate=(
+            sum(r.gate_false_block for r in gate_cases) / len(gate_cases)
+            if gate_cases
+            else None
+        ),
+        non_acl_false_positive_rate=(
+            sum(r.non_acl_false_positive for r in non_acl_cases) / len(non_acl_cases)
+            if non_acl_cases
+            else None
+        ),
         retrieval_subset_passed=subset_passed,
         retrieval_subset_total=len(subset),
         retrieval_subset_pass_rate=subset_passed / len(subset) if subset else None,

@@ -26,6 +26,8 @@ def main() -> None:
     ask.add_argument(
         "--no-acl", action="store_true", help="仅限本地模拟语料越权对照实验"
     )
+    ask.add_argument("--evidence-gate", action="store_true")
+    ask.add_argument("--acl-probe", action="store_true")
     for flag in ("version-filter", "title-enrichment", "bm25"):
         ask.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction)
     ask.add_argument("--rerank", action=argparse.BooleanOptionalAction)
@@ -39,8 +41,10 @@ def main() -> None:
     if args.command == "ask":
         if args.rerank_candidates < 1:
             parser.error("--rerank-candidates 必须 >= 1")
-        if args.rerank and args.no_acl:
-            parser.error("--rerank 不支持 --no-acl")
+        if args.acl_probe and not args.evidence_gate:
+            parser.error("--acl-probe 需要同时指定 --evidence-gate")
+        if (args.evidence_gate or args.acl_probe) and args.no_acl:
+            parser.error("证据门槛或越权探针不能与 --no-acl 同时开启")
         if args.rerank and args.rerank_candidates < args.top_k:
             parser.error("--rerank-candidates 不能小于 --top-k")
     try:
@@ -52,14 +56,16 @@ def main() -> None:
                 value = getattr(args, flag)
                 if value is not None:
                     setattr(settings.retrieval, f"use_{flag}", value)
+            settings.retrieval.use_evidence_gate = args.evidence_gate
+            settings.retrieval.use_acl_probe = args.acl_probe
             if args.no_acl and (
                 settings.retrieval.use_bm25
                 or settings.retrieval.use_version_filter
                 or settings.retrieval.use_rerank
+                or settings.retrieval.use_evidence_gate
+                or settings.retrieval.use_acl_probe
             ):
-                parser.error("--no-acl 不能与混合检索、重排或版本过滤同时开启")
-            if settings.retrieval.use_rerank and args.rerank_candidates < args.top_k:
-                parser.error("--rerank-candidates 不能小于 --top-k")
+                parser.error("--no-acl 不能与混合检索、重排、版本过滤或 V1.6 开关同时开启")
         store = VectorStore(
             SiliconFlowEmbeddingClient(settings),
             settings.siliconflow_model_name,

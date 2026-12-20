@@ -21,6 +21,16 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+def lexical_coverage(query: str, documents: Mapping[str, Counter[str]]) -> float:
+    q_terms = set(tokenize(query))
+    if not q_terms or not documents:
+        return 0.0
+    coverage = max(
+        sum(term in tf for term in q_terms) / len(q_terms)
+        for tf in documents.values()
+    )
+    return max(0.0, min(1.0, coverage))
+
 def bm25_scores(
     query: str,
     documents: Mapping[str, Counter[str]],

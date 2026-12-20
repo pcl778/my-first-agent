@@ -96,6 +96,10 @@ class CaseEvalResult(BaseModel):
     multi_hop_chunk_complete_at_k: bool | None = None
     retrieval_dependent: bool = False
     prompt_tokens: int = 0
+    llm_calls: int = 0
+    false_refusal: bool | None = None
+    gate_false_block: bool | None = None
+    non_acl_false_positive: bool | None = None
     rerank_input_tokens: int = 0
     rerank_ms: float = 0.0
     gold_chunk_ranks: dict[str, int | None] = Field(default_factory=dict)
@@ -140,6 +144,10 @@ class EvalReport(BaseModel):
     overall_passed: int = 0
     overall_total: int = 0
     overall_pass_rate: float = 0.0
+    total_llm_calls: int = 0
+    false_refusal_rate: float | None = None
+    gate_false_block_rate: float | None = None
+    non_acl_false_positive_rate: float | None = None
     retrieval_subset_passed: int = 0
     retrieval_subset_total: int = 0
     retrieval_subset_pass_rate: float | None = None

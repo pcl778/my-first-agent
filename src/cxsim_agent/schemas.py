@@ -94,6 +94,8 @@ class InternalTrace(BaseModel):
     config_snapshot: dict
     internal_reason: str = ""
     route_taken: str = ""
+    llm_calls: int = 0
+    evidence_signals: dict[str, float | bool | None] = Field(default_factory=dict)
     retrieved_chunks: list[ChunkHit] = Field(default_factory=list)
     reranked_candidate_ids: list[str] = Field(default_factory=list)
     acl_decisions: list[AclDecision] = Field(default_factory=list)

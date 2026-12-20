@@ -12,11 +12,20 @@ class RetrievalConfig(BaseModel):
     rerank_candidates: int = Field(default=10, gt=0)
     use_version_filter: bool = False
     use_title_enrichment: bool = False
+    use_evidence_gate: bool = False
+    use_acl_probe: bool = False
+    gate_min_cosine: float = Field(default=0.52, ge=0.0, le=1.0)
+    gate_min_coverage: float = Field(default=0.40, ge=0.0, le=1.0)
+    probe_min_cosine: float = Field(default=0.48, ge=0.0, le=1.0)
+    probe_min_coverage: float = Field(default=0.15, ge=0.0, le=1.0)
+    probe_min_margin: float = Field(default=0.10, ge=-1.0, le=1.0)
 
     @model_validator(mode="after")
     def check_candidates(self) -> Self:
         if self.use_rerank and self.rerank_candidates < self.top_k:
             raise ValueError("rerank_candidates 不能小于 top_k")
+        if self.use_acl_probe and not self.use_evidence_gate:
+            raise ValueError("use_acl_probe 需要同时开启 use_evidence_gate")
         return self
 
 

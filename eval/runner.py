@@ -274,6 +274,8 @@ def main(
         "--title-enrichment", action="store_true", help="增强切片向量化文本"
     )
     parser.add_argument("--bm25", action="store_true", help="启用 BM25 + RRF 混合检索")
+    parser.add_argument("--evidence-gate", action="store_true")
+    parser.add_argument("--acl-probe", action="store_true")
     parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--rerank-candidates", type=int, default=10)
     parser.add_argument("--top-k", type=int, default=5)
@@ -292,6 +294,10 @@ def main(
         parser.error("--rerank-candidates 不能小于 --top-k")
     if args.no_acl and args.bm25:
         parser.error("--bm25 不支持 --no-acl")
+    if args.acl_probe and not args.evidence_gate:
+        parser.error("--acl-probe 需要同时指定 --evidence-gate")
+    if (args.evidence_gate or args.acl_probe) and args.no_acl:
+        parser.error("V1.6 开关不能与 --no-acl 同时开启")
     name = (
         args.run_name
         or f"{args.pipeline}-{args.split}-{datetime.now():%Y%m%d-%H%M%S-%f}"
@@ -316,6 +322,15 @@ def main(
                 case, row.traces[-1], chunks, row.gold_chunk_ranks
             )
             metrics["prompt_tokens"] = prompt_tokens(row.traces)
+            metrics["llm_calls"] = sum(t.llm_calls for t in row.traces)
+            metrics["false_refusal"] = (
+                case.expect_status != "rejected"
+                and row.responses[-1].status == "rejected"
+            )
+            metrics["non_acl_false_positive"] = (
+                case.expect_internal_reason != "acl_denied"
+                and row.traces[-1].internal_reason == "acl_denied"
+            )
             metrics.update(rerank_metrics(row.traces))
             results.append(row.model_copy(update=metrics))
             matched.append(case)
@@ -338,6 +353,8 @@ def main(
     if pipeline is None:
         settings = Settings()
         settings.retrieval.acl_prefilter = not args.no_acl
+        settings.retrieval.use_evidence_gate = args.evidence_gate
+        settings.retrieval.use_acl_probe = args.acl_probe
         settings.retrieval.use_version_filter = args.version_filter
         settings.retrieval.use_title_enrichment = args.title_enrichment
         settings.retrieval.use_bm25 = args.bm25

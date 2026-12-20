@@ -37,20 +37,129 @@ def run_v0(
     use_version_filter = settings.retrieval.use_version_filter
     use_bm25 = settings.retrieval.use_bm25
     use_rerank = settings.retrieval.use_rerank
+    use_evidence_gate = settings.retrieval.use_evidence_gate
+    use_acl_probe = settings.retrieval.use_acl_probe
     acl_prefilter = (
-        settings.retrieval.acl_prefilter or use_version_filter or use_bm25 or use_rerank
+        settings.retrieval.acl_prefilter
+        or use_version_filter
+        or use_bm25
+        or use_rerank
+        or use_evidence_gate
     )
     top_k = settings.retrieval.top_k
-    hits, decisions = store.search(
-        request.question,
-        request.user,
-        top_k=max(settings.retrieval.rerank_candidates, top_k) if use_rerank else top_k,
-        acl_prefilter=acl_prefilter,
-        use_version_filter=use_version_filter,
-        use_bm25=use_bm25,
-    )
+    q_vec = None
+    evidence_signals: dict[str, float | bool | None] = {}
+    if use_evidence_gate:
+        hits, decisions, signals, q_vec = store.search_with_signals(
+            request.question,
+            request.user,
+            top_k=max(settings.retrieval.rerank_candidates, top_k)
+            if use_rerank
+            else top_k,
+            acl_prefilter=True,
+            use_version_filter=use_version_filter,
+            use_bm25=use_bm25,
+        )
+        evidence_signals = {
+            "auth_max_cosine": signals.auth_max_cosine,
+            "auth_max_coverage": signals.auth_max_coverage,
+        }
+    else:
+        hits, decisions = store.search(
+            request.question,
+            request.user,
+            top_k=max(settings.retrieval.rerank_candidates, top_k)
+            if use_rerank
+            else top_k,
+            acl_prefilter=acl_prefilter,
+            use_version_filter=use_version_filter,
+            use_bm25=use_bm25,
+        )
     retrieved = perf_counter()
     rerank_tokens = 0
+    gate_allow = True
+    if use_evidence_gate:
+        gate_allow = bool(hits) and (
+            evidence_signals["auth_max_cosine"] >= settings.retrieval.gate_min_cosine
+            or evidence_signals["auth_max_coverage"]
+            >= settings.retrieval.gate_min_coverage
+        )
+        evidence_signals["gate_allow"] = gate_allow
+    probe_hit = False
+    internal_reason = ""
+    if use_evidence_gate and not gate_allow and llm is not None:
+        internal_reason = "no_evidence"
+        if use_acl_probe:
+            denied = store.probe_denied(
+                request.question,
+                q_vec,
+                request.user,
+                use_version_filter=use_version_filter,
+            )
+            denied_cosine = denied["denied_max_cosine"]
+            denied_coverage = denied["denied_max_coverage"]
+            cos_margin = denied_cosine - evidence_signals["auth_max_cosine"]
+            probe_hit = (
+                denied_cosine >= settings.retrieval.probe_min_cosine
+                and denied_coverage >= settings.retrieval.probe_min_coverage
+                and cos_margin >= settings.retrieval.probe_min_margin
+            )
+            evidence_signals.update(
+                denied_max_cosine=denied_cosine,
+                denied_max_coverage=denied_coverage,
+                cos_margin=cos_margin,
+                acl_probe_hit=probe_hit,
+            )
+            if probe_hit:
+                internal_reason = "acl_denied"
+        end = perf_counter()
+        status = (
+            "blocked"
+            if internal_reason == "acl_denied"
+            and not settings.generation.mask_acl_denial
+            else "rejected"
+        )
+        response = PublicResponse(
+            request_id=request_id, status=status, answer_text=REFUSAL, citations=[]
+        )
+        snapshot = settings.safe_snapshot()
+        snapshot["retrieval"].update(
+            top_k=top_k, acl_prefilter=True, score_type="rrf" if use_bm25 else "cosine"
+        )
+        snapshot["generation"]["use_citation_check"] = False
+        snapshot["agent"].update(
+            use_multi_step=False, use_clarification=False, use_calculator=False
+        )
+        route = "v1_6_b_acl_probe" if use_acl_probe else "v1_6_a_evidence_gate"
+        trace = InternalTrace(
+            request_id=request_id,
+            user_id=request.user.user_id,
+            tenant_id=request.user.tenant_id,
+            route_taken=route,
+            steps=1,
+            config_snapshot=snapshot,
+            internal_reason=internal_reason,
+            llm_calls=0,
+            evidence_signals=evidence_signals,
+            retrieved_chunks=[
+                ChunkHit(chunk_id=c.chunk_id, doc_id=c.meta.doc_id, score=score)
+                for c, score in hits
+            ],
+            acl_decisions=decisions,
+            token_usage={
+                "rerank_input_tokens": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+            latency_ms={
+                "retrieval_ms": (retrieved - start) * 1000,
+                "rerank_ms": 0,
+                "generation_ms": 0,
+                "total_ms": (end - start) * 1000,
+            },
+        )
+        return response, trace
     fallback = False
     candidate_ids = []
     if use_rerank:
@@ -109,6 +218,7 @@ def run_v0(
                 )
     end = perf_counter()
     rejected = result.text == REFUSAL
+    llm_calls = 1 if hits and llm is not None else 0
     response = PublicResponse(
         request_id=request_id,
         status="rejected" if rejected else "answered",
@@ -126,7 +236,9 @@ def run_v0(
         use_multi_step=False, use_clarification=False, use_calculator=False
     )
     route = "v0_naive"
-    if use_rerank:
+    if use_evidence_gate:
+        route = "v1_6_b_acl_probe" if use_acl_probe else "v1_6_a_evidence_gate"
+    elif use_rerank:
         route = "v1_5_rerank"
         snapshot["retrieval"].update(
             rerank_model=settings.siliconflow_rerank_model,
@@ -148,7 +260,9 @@ def run_v0(
         route_taken=route,
         steps=1,
         config_snapshot=snapshot,
-        internal_reason="no_evidence" if rejected and llm is not None else "",
+        internal_reason=internal_reason or ("no_evidence" if rejected and llm is not None else ""),
+        llm_calls=llm_calls,
+        evidence_signals=evidence_signals,
         retrieved_chunks=[
             ChunkHit(chunk_id=c.chunk_id, doc_id=c.meta.doc_id, score=score)
             for c, score in hits

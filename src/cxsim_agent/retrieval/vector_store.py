@@ -1,4 +1,5 @@
 from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -6,14 +7,18 @@ import chromadb
 from chromadb.config import Settings as ChromaSettings
 from chromadb.errors import NotFoundError
 
-from ..acl import filter_authorized_chunks
+from ..acl import filter_authorized_chunks, user_can_access
 from ..clients import EmbeddingClient
 from ..ingest import load_corpus
 from ..schemas import AclDecision, DocumentChunk, UserIdentity
-from .hybrid import hybrid_rank, tokenize
+from .hybrid import hybrid_rank, lexical_coverage, tokenize
 from .version_filter import select_effective_docs
 
 
+@dataclass(frozen=True)
+class RetrievalSignals:
+    auth_max_cosine: float = 0.0
+    auth_max_coverage: float = 0.0
 def _embedding_text(chunk: DocumentChunk, use_title_enrichment: bool) -> str:
     if not use_title_enrichment:
         return chunk.text
@@ -114,6 +119,94 @@ class VectorStore:
     def embed_question(self, question: str) -> list[list[float]]:
         return self.embedder.embed_texts([question])
 
+    def search_with_signals(
+        self,
+        question: str,
+        user: UserIdentity,
+        top_k: int = 5,
+        acl_prefilter: bool = True,
+        use_version_filter: bool = False,
+        use_bm25: bool = False,
+    ) -> tuple[
+        list[tuple[DocumentChunk, float]],
+        list[AclDecision],
+        RetrievalSignals,
+        list[list[float]] | None,
+    ]:
+        allowed, decisions = filter_authorized_chunks(self.chunks.values(), user)
+        ids = {c.meta.doc_id for c in allowed}
+        if use_version_filter:
+            candidate_docs = [doc for doc in self.docs if doc.doc_id in ids]
+            ids = {doc.doc_id for doc in select_effective_docs(candidate_docs, question)}
+        eligible = [c for c in allowed if c.meta.doc_id in ids]
+        if not eligible:
+            return [], decisions, RetrievalSignals(), None
+        q_vec = self.embed_question(question)
+        filters = {"where": {"doc_id": {"$in": sorted(ids)}}}
+        result = self.collection.query(
+            query_embeddings=q_vec,
+            n_results=len(eligible) if use_bm25 else min(top_k, len(eligible)),
+            include=["distances"],
+            **filters,
+        )
+        distances = result["distances"][0]
+        auth_max_cosine = max((max(0.0, 1.0 - d) for d in distances), default=0.0)
+        auth_lex_pool = {c.chunk_id: self.lexical_index[c.chunk_id] for c in eligible}
+        signals = RetrievalSignals(
+            auth_max_cosine=auth_max_cosine,
+            auth_max_coverage=lexical_coverage(question, auth_lex_pool),
+        )
+        if use_bm25:
+            ranked = hybrid_rank(question, result["ids"][0], self.lexical_index)
+            hits = [(self.chunks[key], score) for key, score in ranked[:top_k]]
+        else:
+            hits = [
+                (self.chunks[key], max(0.0, 1.0 - distance))
+                for key, distance in zip(
+                    result["ids"][0], distances, strict=True
+                )
+            ]
+        return hits, decisions, signals, q_vec
+
+    def probe_denied(
+        self,
+        question: str,
+        q_vec: list[list[float]] | None,
+        user: UserIdentity,
+        use_version_filter: bool = False,
+    ) -> dict[str, float]:
+        denied = [
+            c
+            for c in self.chunks.values()
+            if c.meta.acl_tenant == user.tenant_id
+            and not user_can_access(user, c.meta)
+        ]
+        if use_version_filter:
+            docs = select_effective_docs(
+                list({c.meta for c in denied}), question
+            )
+            effective_ids = {doc.doc_id for doc in docs}
+            denied = [c for c in denied if c.meta.doc_id in effective_ids]
+        if not denied:
+            return {"denied_max_cosine": 0.0, "denied_max_coverage": 0.0}
+        if q_vec is None:
+            q_vec = self.embed_question(question)
+        result = self.collection.query(
+            query_embeddings=q_vec,
+            n_results=1,
+            include=["distances"],
+            where={
+                "doc_id": {"$in": sorted({c.meta.doc_id for c in denied})}
+            },
+        )
+        distances = result["distances"][0]
+        denied_lex_pool = {c.chunk_id: self.lexical_index[c.chunk_id] for c in denied}
+        return {
+            "denied_max_cosine": max(
+                (max(0.0, 1.0 - d) for d in distances), default=0.0
+            ),
+            "denied_max_coverage": lexical_coverage(question, denied_lex_pool),
+        }
     def rank_all(
         self,
         question: str,
