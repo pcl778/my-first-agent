@@ -1,3 +1,4 @@
+import json
 import re
 import unicodedata
 from time import perf_counter
@@ -20,6 +21,7 @@ from ..schemas import (
     QueryRequest,
     ToolCallRecord,
 )
+from ..tools.calculator import CalculatorError, evaluate_batch
 from .v0_naive import REFUSAL
 
 
@@ -53,6 +55,8 @@ class AgentState(TypedDict, total=False):
     pending_tool_calls: list[dict[str, Any]]
     search_calls: int
     seen_queries: list[str]
+    calc_calls: int
+    seen_calcs: list[str]
     agent_added_chunks: int
     trace: InternalTrace
 
@@ -64,6 +68,38 @@ def _trace(state: AgentState, name: str) -> list[str]:
 def _norm_query(query: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", query).casefold().split())
 
+
+CALC_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "calculate",
+        "description": "仅支持 + - * / 与 abs/min/max 的十进制精确运算，不支持 ** 或变量。分档比较请使用未舍入的 value，最终金额展示可通过 round_digits 按 ROUND_HALF_UP 舍入。纯概念、条款、权限或无需运算的问题请直接作答或拒答，不要调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array", "minItems": 1, "maxItems": 10,
+                    "items": {
+                        "type": "object", "additionalProperties": False,
+                        "properties": {
+                            "label": {"type": "string"},
+                            "expression": {"type": "string"},
+                            "round_digits": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 6,
+                                "description": "可选，最终展示按 ROUND_HALF_UP 保留的小数位数（0-6）；仅用于分档比较时可省略",
+                            },
+                        },
+                        "required": ["label", "expression"],
+                    },
+                },
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+    },
+}]
 
 SEARCH_TOOLS = [{
     "type": "function",
@@ -92,8 +128,18 @@ def _prompt(request: QueryRequest, hits: list[tuple[DocumentChunk, float]]) -> s
     )
 
 
-def _agent_tool_prompt(request: QueryRequest, hits: list[tuple[DocumentChunk, float]]) -> str:
-    return _prompt(request, hits) + "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索。"
+def _calc_fingerprint(items: Any) -> str:
+    if isinstance(items, list) and all(isinstance(it, dict) for it in items):
+        normalized = [
+            {
+                "label": str(it.get("label", "")).strip(),
+                "expression": re.sub(r"\s+", "", str(it.get("expression", ""))),
+                "round_digits": it.get("round_digits"),
+            }
+            for it in items
+        ]
+        return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
 
 
 def _usage(state: AgentState, usage: Any, reasoning_tokens: int, started: float) -> dict[str, Any]:
@@ -258,24 +304,46 @@ def build_v2_graph(
             }
         started = perf_counter()
         request, hits = state["request"], state.get("hits", [])
-        agent_tool = settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
-        if agent_tool:
+        agent_mode = (
+            settings.agent.use_multi_step
+            and settings.agent.multi_step_mode == "agent_tool"
+        ) or settings.agent.use_calculator
+        if agent_mode:
             messages = list(state.get("messages", []))
             signals = dict(state.get("evidence_signals", {}))
             signals.setdefault("initial_context_chunks", len(hits))
-            if not messages:
-                messages = [{"role": "user", "content": _agent_tool_prompt(request, hits)}]
             max_ctx = max(settings.retrieval.top_k, settings.agent.max_context_chunks)
             can_search = (
-                state.get("search_calls", 0) < settings.agent.max_search_calls
+                settings.agent.use_multi_step
+                and settings.agent.multi_step_mode == "agent_tool"
+                and state.get("search_calls", 0) < settings.agent.max_search_calls
                 and len(hits) < max_ctx
                 and state.get("steps", 0) + 1 < settings.agent.max_steps
             )
+            can_calculate = (
+                settings.agent.use_calculator
+                and state.get("calc_calls", 0) < settings.agent.max_calc_calls
+                and state.get("steps", 0) + 1 < settings.agent.max_steps
+            )
+            active_tools = []
+            if can_search:
+                active_tools.extend(SEARCH_TOOLS)
+            if can_calculate:
+                active_tools.extend(CALC_TOOLS)
+            if not messages:
+                prompt = _prompt(request, hits)
+                if can_search and can_calculate:
+                    prompt += "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索；涉及比例、折让、封顶、报销或合计等数值运算时，请调用 calculate 获取精确十进制结果。"
+                elif can_search:
+                    prompt += "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索。"
+                elif can_calculate:
+                    prompt += "\n涉及比例、折让、封顶、报销或合计等数值运算时，请调用 calculate（可一次批量传入多项 items）获取精确十进制结果；纯概念、条款、权限或无需运算的问题请直接作答或拒答，不要调用计算器。"
+                messages = [{"role": "user", "content": prompt}]
             if hasattr(llm, "chat"):
                 result = llm.chat(
                     messages,
-                    tools=SEARCH_TOOLS if can_search else None,
-                    tool_choice="auto" if can_search else None,
+                    tools=active_tools or None,
+                    tool_choice="auto" if active_tools else None,
                 )
                 text, usage, reasoning_tokens = result.text.strip(), result, result.reasoning_tokens
             else:
@@ -286,7 +354,7 @@ def build_v2_graph(
                 return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
                         "internal_reason": "budget_exceeded",
                         "evidence_signals": {**signals, "probe_source": "none"}}
-            if getattr(result, "tool_calls", ()) and can_search:
+            if getattr(result, "tool_calls", ()):
                 calls = [
                     {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "raw_arguments": tc.raw_arguments}
                     for tc in result.tool_calls
@@ -297,15 +365,19 @@ def build_v2_graph(
                 })
                 return {**common, "messages": messages, "pending_tool_calls": calls,
                         "evidence_signals": signals}
-            signals.update(final_context_chunks=len(hits),
-                       agent_search_calls=state.get("search_calls", 0), agent_added_chunks=state.get("agent_added_chunks", 0),
-                       probe_source="llm_rejected" if text == REFUSAL else "none")
+            signals.update(
+                final_context_chunks=len(hits),
+                agent_search_calls=state.get("search_calls", 0),
+                agent_added_chunks=state.get("agent_added_chunks", 0),
+                calc_calls=state.get("calc_calls", 0),
+                probe_source="llm_rejected" if text == REFUSAL else "none",
+            )
             if text == REFUSAL:
                 return {**common, "messages": messages, "status": "rejected", "answer_text": REFUSAL,
                         "citations": [], "internal_reason": "", "evidence_signals": signals}
-            citations = _citations(request, hits, text)
             return {**common, "messages": messages, "status": "answered", "answer_text": text,
-                    "citations": citations, "internal_reason": "", "evidence_signals": signals}
+                    "citations": _citations(request, hits, text), "internal_reason": "",
+                    "evidence_signals": signals}
 
         prompt = _prompt(request, hits)
         if hasattr(llm, "chat"):
@@ -331,61 +403,99 @@ def build_v2_graph(
         request = state["request"]
         hits = list(state.get("hits", []))
         seen = list(state.get("seen_queries", [])) or [_norm_query(request.question)]
+        seen_calcs = list(state.get("seen_calcs", []))
         records = list(state.get("tool_calls", []))
         messages = list(state.get("messages", []))
         search_calls = state.get("search_calls", 0)
+        calc_calls = state.get("calc_calls", 0)
         added_total = state.get("agent_added_chunks", 0)
         for call in state.get("pending_tool_calls", []):
             name, arguments = call.get("name", ""), call.get("arguments", {})
-            query = arguments.get("query") if isinstance(arguments, dict) else None
+            arguments = arguments if isinstance(arguments, dict) else {}
             rejected, reason, added = False, "", []
-            if name != "search_knowledge":
-                rejected, reason = True, "unknown_tool"
-            elif not isinstance(query, str) or not query.strip():
-                rejected, reason = True, "empty_query"
-            elif _norm_query(query) in seen:
-                rejected, reason = True, "duplicate_query"
-            elif search_calls >= settings.agent.max_search_calls:
-                rejected, reason = True, "search_limit_reached"
-            else:
-                budget_left = max(0, max(settings.retrieval.top_k, settings.agent.max_context_chunks) - len(hits))
-                if budget_left <= 0:
-                    rejected, reason = True, "context_budget_full"
+            content = ""
+            result_payload: dict[str, Any]
+            if name == "search_knowledge":
+                query = arguments.get("query")
+                if not settings.agent.use_multi_step or settings.agent.multi_step_mode != "agent_tool":
+                    rejected, reason = True, "unknown_tool"
+                elif not isinstance(query, str) or not query.strip():
+                    rejected, reason = True, "empty_query"
+                elif _norm_query(query) in seen:
+                    rejected, reason = True, "duplicate_query"
+                elif search_calls >= settings.agent.max_search_calls:
+                    rejected, reason = True, "search_limit_reached"
                 else:
-                    added = store.search_subquery(
-                        query, version_context=request.question, user=request.user,
-                        top_k=min(settings.agent.subquery_top_k, budget_left),
-                        use_version_filter=settings.retrieval.use_version_filter,
-                        use_bm25=settings.retrieval.use_bm25,
-                        exclude_chunk_ids={chunk.chunk_id for chunk, _ in hits},
+                    budget_left = max(0, max(settings.retrieval.top_k, settings.agent.max_context_chunks) - len(hits))
+                    if budget_left <= 0:
+                        rejected, reason = True, "context_budget_full"
+                    else:
+                        added = store.search_subquery(
+                            query, version_context=request.question, user=request.user,
+                            top_k=min(settings.agent.subquery_top_k, budget_left),
+                            use_version_filter=settings.retrieval.use_version_filter,
+                            use_bm25=settings.retrieval.use_bm25,
+                            exclude_chunk_ids={chunk.chunk_id for chunk, _ in hits},
+                        )
+                        added = [(c, score) for c, score in added if user_can_access(request.user, c.meta)]
+                        hits.extend(added)
+                        search_calls += 1
+                        seen.append(_norm_query(query))
+                        added_total += len(added)
+                ids = [chunk.chunk_id for chunk, _ in added]
+                result_payload = {"call_index": search_calls, "added_chunk_ids": ids, "rejected": rejected,
+                                  "reason": reason, "final_context_chunks": len(hits)}
+                if rejected:
+                    content = f"已拦截该检索请求（{reason}），未返回资料。"
+                elif added:
+                    content = "新增授权资料：\n" + "\n\n".join(
+                        f"[{len(hits) - len(added) + i}] {chunk.meta.title} · {chunk.section}\n{chunk.text}"
+                        for i, (chunk, _) in enumerate(added, 1)
                     )
-                    added = [(c, score) for c, score in added if user_can_access(request.user, c.meta)]
-                    hits.extend(added)
-                    search_calls += 1
-                    seen.append(_norm_query(query))
-                    added_total += len(added)
-            ids = [chunk.chunk_id for chunk, _ in added]
-            records.append(ToolCallRecord(tool_name=name, arguments=arguments if isinstance(arguments, dict) else {},
-                result={"call_index": search_calls, "added_chunk_ids": ids, "rejected": rejected,
-                        "reason": reason, "final_context_chunks": len(hits)}))
-            if rejected:
-                content = f"已拦截该检索请求（{reason}），未返回资料。"
-            elif added:
-                content = "新增授权资料：\n" + "\n\n".join(
-                    f"[{len(hits) - len(added) + i}] {chunk.meta.title} · {chunk.section}\n{chunk.text}"
-                    for i, (chunk, _) in enumerate(added, 1)
-                )
+                else:
+                    content = "检索完成，未找到新的授权资料。"
+            elif name == "calculate":
+                items = arguments.get("items")
+                fingerprint = _calc_fingerprint(items)
+                if not settings.agent.use_calculator:
+                    rejected, reason = True, "unknown_tool"
+                elif fingerprint in seen_calcs:
+                    rejected, reason = True, "duplicate_calc"
+                elif calc_calls >= settings.agent.max_calc_calls:
+                    rejected, reason = True, "calc_limit_reached"
+                else:
+                    try:
+                        results = evaluate_batch(items)
+                    except CalculatorError as exc:
+                        rejected, reason = True, "invalid_expression"
+                        content = f"计算请求无效（{exc}），请修正表达式后重试。"
+                    else:
+                        calc_calls += 1
+                        seen_calcs.append(fingerprint)
+                        result_payload = {"call_index": calc_calls, "results": results, "rejected": False,
+                                          "reason": "", "precision": 28, "rounding": "ROUND_HALF_UP"}
+                        content = json.dumps(result_payload, ensure_ascii=False)
+                if rejected:
+                    result_payload = {"call_index": calc_calls, "results": [], "rejected": True,
+                                      "reason": reason, "precision": 28, "rounding": "ROUND_HALF_UP"}
+                    if not content.startswith("计算请求无效"):
+                        content = f"已拦截该计算请求（{reason}），未返回结果。"
             else:
-                content = "检索完成，未找到新的授权资料。"
+                rejected, reason = True, "unknown_tool"
+                result_payload = {"rejected": True, "reason": reason}
+                content = f"已拦截该工具请求（{reason}）。"
+            records.append(ToolCallRecord(tool_name=name, arguments=arguments, result=result_payload))
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": name, "content": content})
         signals = {
             **state.get("evidence_signals", {}),
             "final_context_chunks": len(hits),
             "agent_search_calls": search_calls,
             "agent_added_chunks": added_total,
+            "calc_calls": calc_calls,
         }
         return {"hits": hits, "tool_calls": records, "messages": messages, "pending_tool_calls": [],
-                "search_calls": search_calls, "seen_queries": seen, "agent_added_chunks": added_total,
+                "search_calls": search_calls, "seen_queries": seen, "calc_calls": calc_calls,
+                "seen_calcs": seen_calcs, "agent_added_chunks": added_total,
                 "evidence_signals": signals,
                 "retrieval_ms": state.get("retrieval_ms", 0.0) + (perf_counter() - started) * 1000,
                 "node_trace": _trace(state, "tool_exec")}
@@ -457,10 +567,11 @@ def build_v2_graph(
             multi_step_mode=settings.agent.multi_step_mode,
             max_context_chunks=settings.agent.max_context_chunks,
             max_search_calls=settings.agent.max_search_calls,
+            max_calc_calls=settings.agent.max_calc_calls,
             subquery_top_k=settings.agent.subquery_top_k,
             citation_hop_scan_top_n=settings.agent.citation_hop_scan_top_n,
             use_clarification=False,
-            use_calculator=False,
+            use_calculator=settings.agent.use_calculator,
         )
         elapsed = (perf_counter() - state["started_at"]) * 1000
         response = PublicResponse(
@@ -476,6 +587,7 @@ def build_v2_graph(
             config_snapshot=snapshot,
             internal_reason=state.get("internal_reason", ""),
             route_taken=(
+                "v2_2_calculator" if settings.agent.use_calculator else
                 "v2_1_b_agent_tool"
                 if settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
                 else "v2_1_a_citation_hop" if settings.agent.use_multi_step else "v2_0_graph"
@@ -547,6 +659,8 @@ def run_v2(
         pending_tool_calls=[],
         search_calls=0,
         seen_queries=[_norm_query(request.question)],
+        calc_calls=0,
+        seen_calcs=[],
         agent_added_chunks=0,
         status="rejected",
         answer_text=REFUSAL if llm is not None else "",

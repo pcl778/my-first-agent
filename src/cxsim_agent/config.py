@@ -41,6 +41,7 @@ class AgentConfig(BaseModel):
     multi_step_mode: Literal["citation_hop", "agent_tool"] = "citation_hop"
     use_clarification: bool = False
     use_calculator: bool = False
+    max_calc_calls: int = Field(default=2, ge=1, le=5)
     max_steps: int = Field(default=5, gt=0)
     max_clarify_turns: int = Field(default=2, ge=0)
     token_budget: int = Field(default=12000, gt=0)
