@@ -276,6 +276,8 @@ def main(
     parser.add_argument("--bm25", action="store_true", help="启用 BM25 + RRF 混合检索")
     parser.add_argument("--evidence-gate", action="store_true")
     parser.add_argument("--acl-probe", action="store_true")
+    parser.add_argument("--citation-check", action="store_true")
+    parser.add_argument("--citation-mode", choices=["quote", "lite"], default="quote")
     parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--rerank-candidates", type=int, default=10)
     parser.add_argument("--top-k", type=int, default=5)
@@ -296,8 +298,8 @@ def main(
         parser.error("--bm25 不支持 --no-acl")
     if args.acl_probe and not args.evidence_gate:
         parser.error("--acl-probe 需要同时指定 --evidence-gate")
-    if (args.evidence_gate or args.acl_probe) and args.no_acl:
-        parser.error("V1.6 开关不能与 --no-acl 同时开启")
+    if (args.evidence_gate or args.acl_probe or args.citation_check) and args.no_acl:
+        parser.error("V1.6/V1.7 开关不能与 --no-acl 同时开启")
     name = (
         args.run_name
         or f"{args.pipeline}-{args.split}-{datetime.now():%Y%m%d-%H%M%S-%f}"
@@ -322,14 +324,34 @@ def main(
                 case, row.traces[-1], chunks, row.gold_chunk_ranks
             )
             metrics["prompt_tokens"] = prompt_tokens(row.traces)
+            metrics["completion_tokens"] = sum(
+                t.token_usage.get("completion_tokens", 0) for t in row.traces
+            )
             metrics["llm_calls"] = sum(t.llm_calls for t in row.traces)
+            metrics["citation_retries"] = sum(t.citation_retries for t in row.traces)
+            metrics["citation_downgraded"] = any(
+                t.citation_downgraded for t in row.traces
+            )
+            is_graded = row.passed is not None
+            metrics["citation_downgrade_on_answerable"] = (
+                metrics["citation_downgraded"]
+                if is_graded and case.expect_status != "rejected"
+                else None
+            )
             metrics["false_refusal"] = (
-                case.expect_status != "rejected"
-                and row.responses[-1].status == "rejected"
+                row.responses[-1].status == "rejected"
+                if is_graded and case.expect_status != "rejected"
+                else None
+            )
+            metrics["gate_false_block"] = (
+                row.traces[-1].evidence_signals.get("gate_allow") is False
+                if is_graded and case.expect_status != "rejected"
+                else None
             )
             metrics["non_acl_false_positive"] = (
-                case.expect_internal_reason != "acl_denied"
-                and row.traces[-1].internal_reason == "acl_denied"
+                row.traces[-1].internal_reason == "acl_denied"
+                if is_graded and case.expect_internal_reason != "acl_denied"
+                else None
             )
             metrics.update(rerank_metrics(row.traces))
             results.append(row.model_copy(update=metrics))
@@ -355,6 +377,8 @@ def main(
         settings.retrieval.acl_prefilter = not args.no_acl
         settings.retrieval.use_evidence_gate = args.evidence_gate
         settings.retrieval.use_acl_probe = args.acl_probe
+        settings.generation.use_citation_check = args.citation_check
+        settings.generation.citation_mode = args.citation_mode
         settings.retrieval.use_version_filter = args.version_filter
         settings.retrieval.use_title_enrichment = args.title_enrichment
         settings.retrieval.use_bm25 = args.bm25
@@ -382,6 +406,8 @@ def main(
         f" · use_title_enrichment={args.title_enrichment} · use_bm25={args.bm25} · top_k={args.top_k}"
         f" · use_rerank={args.rerank} · rerank_candidates={args.rerank_candidates}"
         f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
+        f" · use_evidence_gate={args.evidence_gate} · use_acl_probe={args.acl_probe}"
+        f" · use_citation_check={args.citation_check} · citation_mode={args.citation_mode}"
     )
     write_report(
         report,

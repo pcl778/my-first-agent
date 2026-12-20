@@ -104,3 +104,6 @@ class InternalTrace(BaseModel):
     clarification_turns: int = 0
     token_usage: dict = Field(default_factory=dict)
     latency_ms: dict = Field(default_factory=dict)
+    citation_retries: int = 0
+    citation_downgraded: bool = False
+    citation_errors: list[str] = Field(default_factory=list)

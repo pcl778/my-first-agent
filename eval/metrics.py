@@ -173,7 +173,17 @@ def evaluate_case(
         traces=traces,
         **retrieval_metrics(case, trace, chunks, gold_chunk_ranks or {}),
         prompt_tokens=prompt_tokens(traces),
+        completion_tokens=sum(
+            t.token_usage.get("completion_tokens", 0) for t in traces
+        ),
         llm_calls=sum(t.llm_calls for t in traces),
+        citation_retries=sum(t.citation_retries for t in traces),
+        citation_downgraded=any(t.citation_downgraded for t in traces),
+        citation_downgrade_on_answerable=(
+            any(t.citation_downgraded for t in traces)
+            if not retrieval_only and case.expect_status != "rejected"
+            else None
+        ),
         false_refusal=None,
         gate_false_block=None,
         non_acl_false_positive=None,
@@ -253,16 +263,18 @@ def evaluate_case(
     result.citation_valid = valid
     result.numeric_ok = numeric
     result.false_refusal = (
-        response.status == "rejected" if case.expect_status != "rejected" else None
+        response.status == "rejected"
+        if not retrieval_only and case.expect_status != "rejected"
+        else None
     )
     result.gate_false_block = (
         trace.evidence_signals.get("gate_allow") is False
-        if case.expect_status != "rejected"
+        if not retrieval_only and case.expect_status != "rejected"
         else None
     )
     result.non_acl_false_positive = (
         trace.internal_reason == "acl_denied"
-        if case.expect_internal_reason != "acl_denied"
+        if not retrieval_only and case.expect_internal_reason != "acl_denied"
         else None
     )
     result.judge = score
@@ -295,6 +307,11 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         return fmean(values) if values else None
 
     scores = [r.judge for r in results if r.judge]
+    downgrade_rows = [
+        r.citation_downgrade_on_answerable
+        for r in results
+        if r.citation_downgrade_on_answerable is not None
+    ]
     successes = sum(r.passed is True for r in results)
     subset = [r for r in graded if r.retrieval_dependent]
     failed_subset = [r.case_id for r in subset if not r.passed]
@@ -311,6 +328,9 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         overall_total=len(graded),
         overall_pass_rate=successes / len(graded) if graded else 0.0,
         total_llm_calls=sum(r.llm_calls for r in results),
+        total_citation_retries=sum(r.citation_retries for r in results),
+        total_citation_downgrades=sum(r.citation_downgraded for r in results),
+        citation_downgrade_rate=(fmean(downgrade_rows) if downgrade_rows else None),
         false_refusal_rate=(
             sum(r.false_refusal for r in false_refusal_cases) / len(false_refusal_cases)
             if false_refusal_cases
@@ -339,6 +359,7 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         multi_hop_chunk_recall_at_k=avg("recall_at_k", multi),
         multi_hop_chunk_completeness_at_k=avg("multi_hop_chunk_complete_at_k"),
         avg_prompt_tokens=avg("prompt_tokens"),
+        avg_completion_tokens=avg("completion_tokens"),
         avg_rerank_tokens=avg("rerank_input_tokens"),
         p95_rerank_latency_ms=sorted(r.rerank_ms for r in results)[
             ceil(0.95 * len(results)) - 1

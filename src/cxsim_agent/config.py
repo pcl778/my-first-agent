@@ -1,4 +1,4 @@
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,7 +30,9 @@ class RetrievalConfig(BaseModel):
 
 
 class GenerationConfig(BaseModel):
-    use_citation_check: bool = True
+    use_citation_check: bool = False
+    citation_mode: Literal["quote", "lite"] = "quote"
+    citation_max_retries: int = Field(default=1, ge=0, le=3)
     mask_acl_denial: bool = True
 
 

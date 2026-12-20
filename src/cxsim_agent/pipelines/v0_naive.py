@@ -7,6 +7,14 @@ import httpx
 from ..acl import user_can_access
 from ..clients import LLMClient, LLMResult, RerankerClient, SiliconFlowRerankerClient
 from ..config import Settings
+from ..generation.citations import (
+    build_lite_structured_prompt,
+    build_structured_prompt,
+    parse_lite_structured_payload,
+    parse_structured_payload,
+    validate_and_render,
+    validate_and_render_lite,
+)
 from ..retrieval.vector_store import VectorStore
 from ..schemas import (
     ChunkHit,
@@ -39,12 +47,20 @@ def run_v0(
     use_rerank = settings.retrieval.use_rerank
     use_evidence_gate = settings.retrieval.use_evidence_gate
     use_acl_probe = settings.retrieval.use_acl_probe
+    use_citation_check = settings.generation.use_citation_check
+    citation_mode = settings.generation.citation_mode
+    citation_route = (
+        "v1_7_lite_citation_check"
+        if citation_mode == "lite"
+        else "v1_7_citation_check"
+    )
     acl_prefilter = (
         settings.retrieval.acl_prefilter
         or use_version_filter
         or use_bm25
         or use_rerank
         or use_evidence_gate
+        or use_citation_check
     )
     top_k = settings.retrieval.top_k
     q_vec = None
@@ -126,11 +142,17 @@ def run_v0(
         snapshot["retrieval"].update(
             top_k=top_k, acl_prefilter=True, score_type="rrf" if use_bm25 else "cosine"
         )
-        snapshot["generation"]["use_citation_check"] = False
+        snapshot["generation"]["use_citation_check"] = use_citation_check
+        snapshot["generation"]["citation_mode"] = citation_mode
+        snapshot["generation"]["citation_max_retries"] = settings.generation.citation_max_retries
         snapshot["agent"].update(
             use_multi_step=False, use_clarification=False, use_calculator=False
         )
-        route = "v1_6_b_acl_probe" if use_acl_probe else "v1_6_a_evidence_gate"
+        route = (
+            citation_route
+            if use_citation_check
+            else ("v1_6_b_acl_probe" if use_acl_probe else "v1_6_a_evidence_gate")
+        )
         trace = InternalTrace(
             request_id=request_id,
             user_id=request.user.user_id,
@@ -193,50 +215,121 @@ def run_v0(
     ranked_at = perf_counter() if use_rerank and hits else retrieved
     result = LLMResult(REFUSAL, 0, 0, 0)
     citations = []
-    if hits and llm is not None:
-        context = "\n\n".join(
-            f"[{i}] {_context_text(c)}" for i, (c, _) in enumerate(hits, 1)
-        )
-        result = llm.generate(
-            "你是鑫存半导体知识助手。仅依据下列资料简短回答问题，在依据后标注 [1] 这样的资料编号。"
-            f"资料不足时只回答“{REFUSAL}”，不要猜测或透露其他资料的存在。\n"
-            f"资料：\n{context}\n问题：{request.question}"
-        )
-        refs = set(re.findall(r"\[(\d+)\]", result.text))
-        for i, (chunk, _) in enumerate(hits, 1):
-            if str(i) in refs:
-                citations.append(
-                    Citation(
-                        ref_id=i,
-                        doc_id=chunk.meta.doc_id,
-                        title=chunk.meta.title,
-                        version=chunk.meta.version,
-                        section=chunk.section,
-                        location=chunk.location,
-                        quote=chunk.text.strip(),
+    citation_retries = 0
+    citation_downgraded = False
+    citation_errors: list[str] = []
+    generation_ms = 0.0
+    prompt_tokens_total = 0
+    completion_tokens_total = 0
+    total_tokens_total = 0
+    if hits and llm is not None and use_citation_check:
+        retry_errors = None
+        attempts = 1 + settings.generation.citation_max_retries
+        is_lite = citation_mode == "lite"
+        for attempt in range(attempts):
+            prompt = (
+                build_lite_structured_prompt(request.question, hits, retry_errors)
+                if is_lite
+                else build_structured_prompt(request.question, hits, retry_errors)
+            )
+            result = llm.generate(prompt)
+            prompt_tokens_total += result.prompt_tokens
+            completion_tokens_total += result.completion_tokens
+            total_tokens_total += result.total_tokens
+            if is_lite:
+                payload, errors = parse_lite_structured_payload(result.text)
+                if payload is not None:
+                    valid, errors, answer_text, citations = validate_and_render_lite(
+                        payload, hits, request.user
                     )
+                else:
+                    valid = False
+            else:
+                payload, errors = parse_structured_payload(result.text)
+                if payload is not None:
+                    valid, errors, answer_text, citations = validate_and_render(
+                        payload, hits, request.user
+                    )
+                else:
+                    valid = False
+            if payload is not None and valid:
+                response = PublicResponse(
+                    request_id=request_id,
+                    status=payload.status,
+                    answer_text=answer_text,
+                    citations=citations,
                 )
+                internal_reason = "no_evidence" if payload.status == "rejected" else ""
+                break
+            if attempt + 1 < attempts:
+                citation_retries += 1
+                retry_errors = errors
+            else:
+                citation_errors = errors
+                citation_downgraded = True
+                response = PublicResponse(
+                    request_id=request_id,
+                    status="rejected",
+                    answer_text=REFUSAL,
+                    citations=[],
+                )
+                internal_reason = "citation_check_failed"
+    else:
+        if hits and llm is not None:
+            context = "\n\n".join(
+                f"[{i}] {_context_text(c)}" for i, (c, _) in enumerate(hits, 1)
+            )
+            result = llm.generate(
+                "你是鑫存半导体知识助手。仅依据下列资料简短回答问题，在依据后标注 [1] 这样的资料编号。"
+                f"资料不足时只回答“{REFUSAL}”，不要猜测或透露其他资料的存在。\n"
+                f"资料：\n{context}\n问题：{request.question}"
+            )
+            prompt_tokens_total = result.prompt_tokens
+            completion_tokens_total = result.completion_tokens
+            total_tokens_total = result.total_tokens
+            refs = set(re.findall(r"\[(\d+)\]", result.text))
+            for i, (chunk, _) in enumerate(hits, 1):
+                if str(i) in refs:
+                    citations.append(
+                        Citation(
+                            ref_id=i,
+                            doc_id=chunk.meta.doc_id,
+                            title=chunk.meta.title,
+                            version=chunk.meta.version,
+                            section=chunk.section,
+                            location=chunk.location,
+                            quote=chunk.text.strip(),
+                        )
+                    )
+            generation_ms = 0.0
+        rejected = result.text == REFUSAL
+        response = PublicResponse(
+            request_id=request_id,
+            status="rejected" if rejected else "answered",
+            answer_text=result.text if llm is not None else "",
+            citations=citations,
+        )
     end = perf_counter()
-    rejected = result.text == REFUSAL
-    llm_calls = 1 if hits and llm is not None else 0
-    response = PublicResponse(
-        request_id=request_id,
-        status="rejected" if rejected else "answered",
-        answer_text=result.text if llm is not None else "",
-        citations=citations,
-    )
+    if hits and llm is not None:
+        generation_ms = (end - ranked_at) * 1000
+    llm_calls = (1 + citation_retries) if hits and llm is not None else 0
+
     snapshot = settings.safe_snapshot()
     snapshot["retrieval"].update(
         top_k=top_k,
         acl_prefilter=acl_prefilter,
         score_type="rrf" if use_bm25 else "cosine",
     )
-    snapshot["generation"]["use_citation_check"] = False
+    snapshot["generation"]["use_citation_check"] = use_citation_check
+    snapshot["generation"]["citation_mode"] = citation_mode
+    snapshot["generation"]["citation_max_retries"] = settings.generation.citation_max_retries
     snapshot["agent"].update(
         use_multi_step=False, use_clarification=False, use_calculator=False
     )
     route = "v0_naive"
-    if use_evidence_gate:
+    if use_citation_check:
+        route = citation_route
+    elif use_evidence_gate:
         route = "v1_6_b_acl_probe" if use_acl_probe else "v1_6_a_evidence_gate"
     elif use_rerank:
         route = "v1_5_rerank"
@@ -260,7 +353,11 @@ def run_v0(
         route_taken=route,
         steps=1,
         config_snapshot=snapshot,
-        internal_reason=internal_reason or ("no_evidence" if rejected and llm is not None else ""),
+        internal_reason=internal_reason or (
+            "no_evidence"
+            if response.status == "rejected" and llm is not None
+            else ""
+        ),
         llm_calls=llm_calls,
         evidence_signals=evidence_signals,
         retrieved_chunks=[
@@ -271,17 +368,18 @@ def run_v0(
         acl_decisions=decisions,
         token_usage={
             "rerank_input_tokens": rerank_tokens,
-            "prompt_tokens": result.prompt_tokens,
-            "completion_tokens": result.completion_tokens,
-            "total_tokens": result.total_tokens,
+            "prompt_tokens": prompt_tokens_total,
+            "completion_tokens": completion_tokens_total,
+            "total_tokens": total_tokens_total,
         },
         latency_ms={
             "retrieval_ms": (retrieved - start) * 1000,
             "rerank_ms": (ranked_at - retrieved) * 1000,
-            "generation_ms": (end - ranked_at) * 1000
-            if hits and llm is not None
-            else 0,
+            "generation_ms": generation_ms,
             "total_ms": (end - start) * 1000,
         },
+        citation_retries=citation_retries,
+        citation_downgraded=citation_downgraded,
+        citation_errors=citation_errors,
     )
     return response, trace

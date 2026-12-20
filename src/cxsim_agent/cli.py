@@ -28,6 +28,8 @@ def main() -> None:
     )
     ask.add_argument("--evidence-gate", action="store_true")
     ask.add_argument("--acl-probe", action="store_true")
+    ask.add_argument("--citation-check", action="store_true")
+    ask.add_argument("--citation-mode", choices=["quote", "lite"], default="quote")
     for flag in ("version-filter", "title-enrichment", "bm25"):
         ask.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction)
     ask.add_argument("--rerank", action=argparse.BooleanOptionalAction)
@@ -43,8 +45,8 @@ def main() -> None:
             parser.error("--rerank-candidates 必须 >= 1")
         if args.acl_probe and not args.evidence_gate:
             parser.error("--acl-probe 需要同时指定 --evidence-gate")
-        if (args.evidence_gate or args.acl_probe) and args.no_acl:
-            parser.error("证据门槛或越权探针不能与 --no-acl 同时开启")
+        if (args.evidence_gate or args.acl_probe or args.citation_check) and args.no_acl:
+            parser.error("证据门槛、越权探针或引用检查不能与 --no-acl 同时开启")
         if args.rerank and args.rerank_candidates < args.top_k:
             parser.error("--rerank-candidates 不能小于 --top-k")
     try:
@@ -58,14 +60,17 @@ def main() -> None:
                     setattr(settings.retrieval, f"use_{flag}", value)
             settings.retrieval.use_evidence_gate = args.evidence_gate
             settings.retrieval.use_acl_probe = args.acl_probe
+            settings.generation.use_citation_check = args.citation_check
+            settings.generation.citation_mode = args.citation_mode
             if args.no_acl and (
                 settings.retrieval.use_bm25
                 or settings.retrieval.use_version_filter
                 or settings.retrieval.use_rerank
                 or settings.retrieval.use_evidence_gate
                 or settings.retrieval.use_acl_probe
+                or settings.generation.use_citation_check
             ):
-                parser.error("--no-acl 不能与混合检索、重排、版本过滤或 V1.6 开关同时开启")
+                parser.error("--no-acl 不能与混合检索、重排、版本过滤或 V1.6/V1.7 开关同时开启")
         store = VectorStore(
             SiliconFlowEmbeddingClient(settings),
             settings.siliconflow_model_name,
@@ -102,6 +107,10 @@ def main() -> None:
                     "retrieved_chunks",
                     "latency_ms",
                     "token_usage",
+                    "llm_calls",
+                    "citation_retries",
+                    "citation_downgraded",
+                    "citation_errors",
                 }
             )
             print("InternalTrace", json.dumps(summary, ensure_ascii=False, indent=2))
