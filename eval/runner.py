@@ -115,6 +115,8 @@ def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
         "chunk_recall_at_k": "recall_at_k",
         "multi_hop_chunk_recall_at_k": "multi_hop_chunk_complete_at_k",
         "multi_hop_chunk_completeness_at_k": "multi_hop_chunk_complete_at_k",
+        "final_chunk_recall": "final_chunk_recall",
+        "final_multi_hop_chunk_completeness": "final_multi_hop_chunk_complete",
         "chunk_recall_at_5": "recall_at_5",
         "multi_hop_chunk_recall_at_5": "multi_hop_chunk_complete_at_5",
         "multi_hop_chunk_completeness_at_5": "multi_hop_chunk_complete_at_5",
@@ -125,6 +127,12 @@ def retrieval_lines(report: EvalReport, cases: list[EvalCase]) -> list[str]:
         n = sum(getattr(row, field) is not None for row in report.results)
         score = f"{value:.6g}" if value is not None else "N/A"
         lines.append(f"| {key} | {score} | {n} |")
+    lines.append(
+        f"| avg_final_context_chunks | {report.avg_final_context_chunks:.6g} | {len(report.results)} |"
+    )
+    lines.append(
+        f"| total_tool_calls | {report.total_tool_calls} | {len(report.results)} |"
+    )
     lines.append(
         f"| avg_rerank_tokens | {report.avg_rerank_tokens:.6g} | {len(report.results)} |"
     )
@@ -311,6 +319,9 @@ def main(
     parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--rerank-candidates", type=int, default=10)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--multi-step", action="store_true")
+    parser.add_argument("--multi-step-mode", choices=["citation_hop"], default="citation_hop")
+    parser.add_argument("--max-context-chunks", type=int, default=10)
     parser.add_argument("--rescore-jsonl", type=Path, help="从已有轨迹离线重算指标")
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
     parser.add_argument("--output-dir", type=Path, default=Path("eval/reports"))
@@ -318,6 +329,12 @@ def main(
     args = parser.parse_args(argv)
     if args.top_k < 1:
         parser.error("--top-k 必须 >= 1")
+    if args.max_context_chunks < 1:
+        parser.error("--max-context-chunks 必须 >= 1")
+    if args.multi_step and args.pipeline != "v2":
+        parser.error("--multi-step 只能配合 --pipeline v2")
+    if args.multi_step and args.max_context_chunks < args.top_k:
+        parser.error("--max-context-chunks 不能小于 --top-k")
     if args.rerank_candidates < 1:
         parser.error("--rerank-candidates 必须 >= 1")
     if args.rerank and args.no_acl:
@@ -360,6 +377,7 @@ def main(
                 t.token_usage.get("completion_tokens", 0) for t in row.traces
             )
             metrics["llm_calls"] = sum(t.llm_calls for t in row.traces)
+            metrics["tool_calls_count"] = sum(len(t.tool_calls) for t in row.traces)
             metrics["citation_retries"] = sum(t.citation_retries for t in row.traces)
             metrics["citation_downgraded"] = any(
                 t.citation_downgraded for t in row.traces
@@ -417,6 +435,9 @@ def main(
         settings.retrieval.top_k = args.top_k
         settings.retrieval.use_rerank = args.rerank
         settings.retrieval.rerank_candidates = args.rerank_candidates
+        settings.agent.use_multi_step = args.multi_step
+        settings.agent.multi_step_mode = args.multi_step_mode
+        settings.agent.max_context_chunks = args.max_context_chunks
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = (
@@ -444,6 +465,8 @@ def main(
         f" · use_version_filter={args.version_filter} · retrieval_only={args.retrieval_only}"
         f" · use_evidence_gate={args.evidence_gate} · use_acl_probe={args.acl_probe}"
         f" · use_citation_check={args.citation_check} · citation_mode={args.citation_mode}"
+        f" · use_multi_step={args.multi_step} · multi_step_mode={args.multi_step_mode}"
+        f" · max_context_chunks={args.max_context_chunks}"
     )
     write_report(
         report,

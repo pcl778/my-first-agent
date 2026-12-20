@@ -38,11 +38,14 @@ class GenerationConfig(BaseModel):
 
 class AgentConfig(BaseModel):
     use_multi_step: bool = False
+    multi_step_mode: Literal["citation_hop"] = "citation_hop"
     use_clarification: bool = False
     use_calculator: bool = False
     max_steps: int = Field(default=5, gt=0)
     max_clarify_turns: int = Field(default=2, ge=0)
     token_budget: int = Field(default=12000, gt=0)
+    max_context_chunks: int = Field(default=10, gt=0)
+    citation_hop_scan_top_n: int = Field(default=3, ge=1, le=10)
 
 
 class Settings(BaseSettings):

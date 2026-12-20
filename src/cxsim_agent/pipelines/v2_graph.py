@@ -113,14 +113,83 @@ def build_v2_graph(
             )
         return {"evidence_signals": signals, "node_trace": _trace(state, "evidence_gate")}
 
+    def expand_references(state: AgentState) -> dict[str, Any]:
+        started = perf_counter()
+        request = state["request"]
+        initial_hits = state.get("hits", [])
+        scan_hits = initial_hits[: settings.agent.citation_hop_scan_top_n]
+        candidate_refs = list(dict.fromkeys(
+            ref
+            for chunk, _ in scan_hits
+            for ref in re.findall(r"DOC-[A-Z]{3}-\d{2}", chunk.text)
+        ))
+        seen_doc_ids = {chunk.meta.doc_id for chunk, _ in initial_hits}
+        missing_refs = [ref for ref in candidate_refs if ref not in seen_doc_ids]
+        budget_left = max(
+            0,
+            max(settings.retrieval.top_k, settings.agent.max_context_chunks)
+            - len(initial_hits),
+        )
+        added_hits: list[tuple[DocumentChunk, float]] = []
+        skipped_doc_ids: list[str] = []
+        if missing_refs and budget_left > 0:
+            added_hits, skipped_doc_ids = store.fetch_chunks_by_doc_ids(
+                missing_refs,
+                request.question,
+                request.user,
+                state.get("q_vec"),
+                use_version_filter=settings.retrieval.use_version_filter,
+                use_bm25=settings.retrieval.use_bm25,
+                exclude_chunk_ids={chunk.chunk_id for chunk, _ in initial_hits},
+                max_chunks=budget_left,
+            )
+            added_hits = [
+                (chunk, score) for chunk, score in added_hits
+                if user_can_access(request.user, chunk.meta)
+            ]
+        merged_hits = [*initial_hits, *added_hits]
+        signals = {
+            **state.get("evidence_signals", {}),
+            "initial_context_chunks": len(initial_hits),
+            "final_context_chunks": len(merged_hits),
+            "citation_hop_added": len(added_hits),
+        }
+        tool_calls = list(state.get("tool_calls", []))
+        if missing_refs:
+            tool_calls.append(
+                ToolCallRecord(
+                    tool_name="citation_hop_expand",
+                    arguments={
+                        "scan_top_n": settings.agent.citation_hop_scan_top_n,
+                        "candidate_refs": candidate_refs,
+                        "missing_refs": missing_refs,
+                    },
+                    result={
+                        "added_chunk_ids": [chunk.chunk_id for chunk, _ in added_hits],
+                        "skipped_doc_ids": skipped_doc_ids,
+                        "final_context_chunks": len(merged_hits),
+                    },
+                )
+            )
+        return {
+            "hits": merged_hits,
+            "tool_calls": tool_calls,
+            "evidence_signals": signals,
+            "retrieval_ms": state.get("retrieval_ms", 0.0)
+            + (perf_counter() - started) * 1000,
+            "node_trace": _trace(state, "expand_references"),
+        }
+
+
     def gate_route(state: AgentState) -> str:
         if llm is None:
-            return "finalize"
-        return (
-            "agent_step"
-            if state["evidence_signals"].get("gate_allow")
-            else "post_reject_audit"
-        )
+            return "expand_references" if settings.agent.use_multi_step else "finalize"
+        if not state["evidence_signals"].get("gate_allow"):
+            return "post_reject_audit"
+        return "expand_references" if settings.agent.use_multi_step else "agent_step"
+
+    def expand_route(state: AgentState) -> str:
+        return "agent_step" if llm is not None else "finalize"
 
     def agent_step(state: AgentState) -> dict[str, Any]:
         if (
@@ -277,7 +346,12 @@ def build_v2_graph(
         )
         snapshot["generation"]["use_citation_check"] = False
         snapshot["agent"].update(
-            use_multi_step=False, use_clarification=False, use_calculator=False
+            use_multi_step=settings.agent.use_multi_step,
+            multi_step_mode=settings.agent.multi_step_mode,
+            max_context_chunks=settings.agent.max_context_chunks,
+            citation_hop_scan_top_n=settings.agent.citation_hop_scan_top_n,
+            use_clarification=False,
+            use_calculator=False,
         )
         elapsed = (perf_counter() - state["started_at"]) * 1000
         response = PublicResponse(
@@ -292,7 +366,11 @@ def build_v2_graph(
             tenant_id=state["request"].user.tenant_id,
             config_snapshot=snapshot,
             internal_reason=state.get("internal_reason", ""),
-            route_taken="v2_0_graph",
+            route_taken=(
+                "v2_1_a_citation_hop"
+                if settings.agent.use_multi_step
+                else "v2_0_graph"
+            ),
             llm_calls=state.get("llm_calls", 0),
             evidence_signals=state.get("evidence_signals", {}),
             retrieved_chunks=[
@@ -323,12 +401,14 @@ def build_v2_graph(
     graph = StateGraph(AgentState)
     graph.add_node("retrieve", retrieve)
     graph.add_node("evidence_gate", evidence_gate)
+    graph.add_node("expand_references", expand_references)
     graph.add_node("agent_step", agent_step)
     graph.add_node("post_reject_audit", post_reject_audit)
     graph.add_node("finalize", finalize)
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "evidence_gate")
     graph.add_conditional_edges("evidence_gate", gate_route)
+    graph.add_conditional_edges("expand_references", expand_route)
     graph.add_conditional_edges("agent_step", agent_route)
     graph.add_edge("post_reject_audit", "finalize")
     graph.add_edge("finalize", END)

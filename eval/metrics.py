@@ -131,8 +131,13 @@ def retrieval_metrics(
     k = trace.config_snapshot.get("retrieval", {}).get("top_k", 5)
     top_k = set(ranked[:k])
     multi_hop = bool(gold) and len(case.expected_doc_ids) > 1
+    final = set(ranked)
     return {
         "retrieval_dependent": is_retrieval_dependent(case),
+        "final_context_chunks": len(ranked),
+        "final_chunk_recall": len(gold & final) / len(gold) if gold else None,
+        "final_multi_hop_chunk_complete": final >= gold if multi_hop else None,
+        "missing_chunks_final": [key for key in case.expected_chunk_ids if key not in final],
         "context_k": k,
         "recall_at_k": len(gold & top_k) / len(gold) if gold else None,
         "theoretical_max_recall_at_k": min(k, len(gold)) / len(gold) if gold else None,
@@ -177,6 +182,7 @@ def evaluate_case(
             t.token_usage.get("completion_tokens", 0) for t in traces
         ),
         llm_calls=sum(t.llm_calls for t in traces),
+        tool_calls_count=sum(len(t.tool_calls) for t in traces),
         citation_retries=sum(t.citation_retries for t in traces),
         citation_downgraded=any(t.citation_downgraded for t in traces),
         citation_downgrade_on_answerable=(
@@ -328,6 +334,10 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         overall_total=len(graded),
         overall_pass_rate=successes / len(graded) if graded else 0.0,
         total_llm_calls=sum(r.llm_calls for r in results),
+        total_tool_calls=sum(r.tool_calls_count for r in results),
+        avg_final_context_chunks=avg("final_context_chunks") or 0.0,
+        final_chunk_recall=avg("final_chunk_recall"),
+        final_multi_hop_chunk_completeness=avg("final_multi_hop_chunk_complete"),
         total_citation_retries=sum(r.citation_retries for r in results),
         total_citation_downgrades=sum(r.citation_downgraded for r in results),
         citation_downgrade_rate=(fmean(downgrade_rows) if downgrade_rows else None),

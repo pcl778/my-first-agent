@@ -119,6 +119,11 @@ class CaseEvalResult(BaseModel):
     budget_exceeded: bool
     clarification_repeat_violations: int
     route_ok: bool | None
+    final_context_chunks: int = 0
+    final_chunk_recall: float | None = None
+    final_multi_hop_chunk_complete: bool | None = None
+    missing_chunks_final: list[str] = Field(default_factory=list)
+    tool_calls_count: int = 0
 
 
 class BucketSummary(BaseModel):
@@ -177,3 +182,7 @@ class EvalReport(BaseModel):
     budget_exceeded_rate: float
     clarification_repeat_violations: int
     routing_accuracy: float | None
+    avg_final_context_chunks: float = 0.0
+    final_chunk_recall: float | None = None
+    final_multi_hop_chunk_completeness: float | None = None
+    total_tool_calls: int = 0

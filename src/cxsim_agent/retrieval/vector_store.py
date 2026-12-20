@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -167,6 +168,83 @@ class VectorStore:
                 )
             ]
         return hits, decisions, signals, q_vec
+
+    def fetch_chunks_by_doc_ids(
+        self,
+        doc_ids: Sequence[str],
+        question: str,
+        user: UserIdentity,
+        q_vec: list[list[float]] | None = None,
+        *,
+        use_version_filter: bool = False,
+        use_bm25: bool = False,
+        exclude_chunk_ids: set[str] | None = None,
+        max_chunks: int = 4,
+    ) -> tuple[list[tuple[DocumentChunk, float]], list[str]]:
+        ordered_doc_ids = list(dict.fromkeys(doc_ids))
+        if not ordered_doc_ids or max_chunks <= 0:
+            return [], []
+        target_set = set(ordered_doc_ids)
+        target_chunks = [
+            chunk for chunk in self.chunks.values() if chunk.meta.doc_id in target_set
+        ]
+        authorized = [
+            chunk for chunk in target_chunks if user_can_access(user, chunk.meta)
+        ]
+        skipped_doc_ids = [
+            doc_id for doc_id in ordered_doc_ids
+            if not any(chunk.meta.doc_id == doc_id for chunk in authorized)
+        ]
+        valid_doc_ids = {chunk.meta.doc_id for chunk in authorized}
+        if use_version_filter and valid_doc_ids:
+            candidate_docs = [
+                doc for doc in self.docs if doc.doc_id in valid_doc_ids
+            ]
+            effective_ids = {
+                doc.doc_id for doc in select_effective_docs(candidate_docs, question)
+            }
+            skipped_doc_ids.extend(
+                doc_id for doc_id in ordered_doc_ids
+                if doc_id in valid_doc_ids and doc_id not in effective_ids
+            )
+            valid_doc_ids &= effective_ids
+        skipped_doc_ids = list(dict.fromkeys(skipped_doc_ids))
+        excluded = exclude_chunk_ids or set()
+        eligible = [
+            chunk for chunk in authorized
+            if chunk.meta.doc_id in valid_doc_ids and chunk.chunk_id not in excluded
+        ]
+        if not eligible:
+            return [], skipped_doc_ids
+        if q_vec is None:
+            q_vec = self.embed_question(question)
+        total = sum(chunk.meta.doc_id in valid_doc_ids for chunk in self.chunks.values())
+        result = self.collection.query(
+            query_embeddings=q_vec,
+            n_results=total,
+            include=["distances"],
+            where={"doc_id": {"$in": sorted(valid_doc_ids)}},
+        )
+        eligible_ids = {chunk.chunk_id for chunk in eligible}
+        if use_bm25:
+            ranked = hybrid_rank(question, result["ids"][0], self.lexical_index)
+            ordered = [(key, score) for key, score in ranked if key in eligible_ids]
+            added_hits = [(self.chunks[key], score) for key, score in ordered[:max_chunks]]
+        else:
+            ordered = sorted(
+                zip(result["ids"][0], result["distances"][0], strict=True),
+                key=lambda item: item[1],
+            )
+            added_hits = [
+                (self.chunks[key], max(0.0, 1.0 - distance))
+                for key, distance in ordered
+                if key in eligible_ids
+            ][:max_chunks]
+        added_hits = [
+            (chunk, score) for chunk, score in added_hits
+            if chunk.chunk_id not in excluded and user_can_access(user, chunk.meta)
+        ]
+        return added_hits, skipped_doc_ids
 
     def probe_denied(
         self,
