@@ -119,6 +119,11 @@ class CaseEvalResult(BaseModel):
     budget_exceeded: bool
     clarification_repeat_violations: int
     route_ok: bool | None
+    expected_route: str | None = None
+    actual_route: str | None = None
+    unsafe_downgrade: bool | None = None
+    safe_upgrade: bool | None = None
+    tools_schema_attached: bool | None = None
     final_context_chunks: int = 0
     final_chunk_recall: float | None = None
     final_multi_hop_chunk_complete: bool | None = None
@@ -182,6 +187,10 @@ class EvalReport(BaseModel):
     budget_exceeded_rate: float
     clarification_repeat_violations: int
     routing_accuracy: float | None
+    unsafe_downgrade_rate: float | None = None
+    safe_upgrade_rate: float | None = None
+    v1_zero_tool_schema_rate: float | None = None
+    route_confusion: dict[str, int] = Field(default_factory=dict)
     avg_final_context_chunks: float = 0.0
     final_chunk_recall: float | None = None
     final_multi_hop_chunk_completeness: float | None = None

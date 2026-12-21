@@ -199,11 +199,33 @@ def full_lines(report: EvalReport) -> list[str]:
             "|---|---:|",
         ]
     )
-    exclude = {"results", "buckets", "retrieval_subset_failed_case_ids"}
+    exclude = {"results", "buckets", "retrieval_subset_failed_case_ids", "route_confusion"}
     for key, value in report.model_dump(exclude=exclude).items():
-        lines.append(
-            f"| {key} | {value:.6g} |" if value is not None else f"| {key} | N/A |"
-        )
+        if value is None:
+            rendered = "N/A"
+        elif isinstance(value, (int, float)):
+            rendered = f"{value:.6g}"
+        else:
+            rendered = str(value)
+        lines.append(f"| {key} | {rendered} |")
+    if report.route_confusion:
+        lines.extend(["", "| 路由混淆 | 样本数 |", "|---|---:|"])
+        for key, value in report.route_confusion.items():
+            lines.append(f"| {key} | {value} |")
+        lines.extend([
+            "", "| expected_route 分桶 | 样本数 | 通过率 | 平均 Prompt Token | 平均总 Token | 平均 LLM 调用数 |",
+            "|---|---:|---:|---:|---:|---:|",
+        ])
+        for expected in sorted({r.expected_route for r in report.results if r.expected_route}):
+            rows = [r for r in report.results if r.expected_route == expected]
+            passed = [r.passed for r in rows if r.passed is not None]
+            rate = f"{sum(passed) / len(passed):.1%}" if passed else "N/A"
+            lines.append(
+                f"| {expected} | {len(rows)} | {rate} "
+                f"| {sum(r.prompt_tokens for r in rows) / len(rows):.6g} "
+                f"| {sum(r.total_tokens for r in rows) / len(rows):.6g} "
+                f"| {sum(r.llm_calls for r in rows) / len(rows):.6g} |"
+            )
     return lines
 
 
@@ -289,6 +311,17 @@ def v2_pipeline(
     return partial(run_v2, store=store, llm=llm, settings=settings), rank_all
 
 
+def v3_pipeline(
+    settings: Settings, retrieval_only: bool = False
+) -> tuple[PipelineFn, RankFn]:
+    pipeline, rank_all = v2_pipeline(settings, retrieval_only)
+    from cxsim_agent.pipelines.v3_router import run_v3
+    keywords = getattr(pipeline, "keywords", {})
+    store = keywords.get("store")
+    if store is None:
+        return pipeline, rank_all
+    return partial(run_v3, store=store, llm=keywords.get("llm"), settings=settings), rank_all
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -299,7 +332,7 @@ def main(
         description="V0 评测。真实管线使用 Embedding 与 LLM 服务。"
     )
     parser.add_argument("--split", choices=["dev", "heldout"], default="dev")
-    parser.add_argument("--pipeline", choices=["v0", "v2"], default="v0")
+    parser.add_argument("--pipeline", choices=["v0", "v2", "v3"], default="v0")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--no-acl", action="store_true", help="仅限本地模拟对照实验")
     group.add_argument(
@@ -340,14 +373,14 @@ def main(
         parser.error("--max-search-calls 必须在 1 到 5 之间")
     if args.max_calc_calls < 1 or args.max_calc_calls > 5:
         parser.error("--max-calc-calls 必须在 1 到 5 之间")
-    if args.calculator and args.pipeline != "v2":
-        parser.error("--calculator 只能配合 --pipeline v2")
-    if args.checkpoint_db and args.pipeline != "v2":
-        parser.error("--checkpoint-db 只能配合 --pipeline v2")
-    if args.clarification and args.pipeline != "v2":
-        parser.error("--clarification 只能配合 --pipeline v2")
-    if args.multi_step and args.pipeline != "v2":
-        parser.error("--multi-step 只能配合 --pipeline v2")
+    if args.calculator and args.pipeline == "v0":
+        parser.error("--calculator 只能配合 --pipeline v2/v3")
+    if args.checkpoint_db and args.pipeline == "v0":
+        parser.error("--checkpoint-db 只能配合 --pipeline v2/v3")
+    if args.clarification and args.pipeline == "v0":
+        parser.error("--clarification 只能配合 --pipeline v2/v3")
+    if args.multi_step and args.pipeline == "v0":
+        parser.error("--multi-step 只能配合 --pipeline v2/v3")
     if args.multi_step and args.max_context_chunks < args.top_k:
         parser.error("--max-context-chunks 不能小于 --top-k")
     if args.rerank_candidates < 1:
@@ -356,8 +389,8 @@ def main(
         parser.error("--rerank 不支持 --no-acl")
     if args.rerank and args.rerank_candidates < args.top_k:
         parser.error("--rerank-candidates 不能小于 --top-k")
-    if args.pipeline == "v2" and (args.no_acl or args.rerank or args.citation_check):
-        parser.error("V2.0 不支持 --no-acl、--rerank 或 --citation-check")
+    if args.pipeline in ("v2", "v3") and (args.no_acl or args.rerank or args.citation_check):
+        parser.error("V2/V3 不支持 --no-acl、--rerank 或 --citation-check")
     if args.no_acl and args.bm25:
         parser.error("--bm25 不支持 --no-acl")
     if args.acl_probe and not args.evidence_gate:
@@ -418,6 +451,24 @@ def main(
                 if is_graded and case.expect_internal_reason != "acl_denied"
                 else None
             )
+            actual_route = row.traces[-1].route_taken or None
+            metrics["expected_route"] = case.expected_route
+            metrics["actual_route"] = actual_route
+            metrics["route_ok"] = (
+                actual_route == case.expected_route if case.expected_route else None
+            )
+            metrics["unsafe_downgrade"] = (
+                actual_route == "v1" if case.expected_route == "v2" else None
+            )
+            metrics["safe_upgrade"] = (
+                actual_route == "v2" if case.expected_route == "v1" else None
+            )
+            attached = [
+                t.evidence_signals["tools_schema_attached"]
+                for t in row.traces
+                if isinstance(t.evidence_signals.get("tools_schema_attached"), bool)
+            ]
+            metrics["tools_schema_attached"] = any(attached) if attached else None
             metrics.update(rerank_metrics(row.traces))
             results.append(row.model_copy(update=metrics))
             matched.append(case)
@@ -461,9 +512,11 @@ def main(
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = (
+            v3_pipeline(settings, retrieval_only=args.retrieval_only)
+            if args.pipeline == "v3" else
             v2_pipeline(settings, retrieval_only=args.retrieval_only)
-            if args.pipeline == "v2"
-            else v0_pipeline(settings, retrieval_only=args.retrieval_only)
+            if args.pipeline == "v2" else
+            v0_pipeline(settings, retrieval_only=args.retrieval_only)
         )
     report = summarize(
         [

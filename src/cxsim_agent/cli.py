@@ -9,6 +9,7 @@ from .clients import OpenAICompatLLMClient, SiliconFlowEmbeddingClient
 from .config import Settings
 from .pipelines.v0_naive import run_v0
 from .pipelines.v2_graph import run_v2
+from .pipelines.v3_router import run_v3
 from .retrieval.vector_store import VectorStore
 from .schemas import QueryRequest, UserIdentity
 
@@ -19,7 +20,7 @@ def main() -> None:
     index = commands.add_parser("index")
     index.add_argument("--force", action="store_true")
     ask = commands.add_parser("ask")
-    ask.add_argument("--pipeline", choices=["v0", "v2"], default="v0")
+    ask.add_argument("--pipeline", choices=["v0", "v2", "v3"], default="v0")
     ask.add_argument(
         "--role",
         required=True,
@@ -58,14 +59,14 @@ def main() -> None:
             parser.error("--max-search-calls 必须在 1 到 5 之间")
         if args.max_calc_calls < 1 or args.max_calc_calls > 5:
             parser.error("--max-calc-calls 必须在 1 到 5 之间")
-        if args.calculator and args.pipeline != "v2":
-            parser.error("--calculator 只能配合 --pipeline v2")
-        if args.clarification and args.pipeline != "v2":
-            parser.error("--clarification 只能配合 --pipeline v2")
-        if args.checkpoint_db and args.pipeline != "v2":
-            parser.error("--checkpoint-db 只能配合 --pipeline v2")
-        if args.multi_step and args.pipeline != "v2":
-            parser.error("--multi-step 只能配合 --pipeline v2")
+        if args.calculator and args.pipeline == "v0":
+            parser.error("--calculator 只能配合 --pipeline v2/v3")
+        if args.clarification and args.pipeline == "v0":
+            parser.error("--clarification 只能配合 --pipeline v2/v3")
+        if args.checkpoint_db and args.pipeline == "v0":
+            parser.error("--checkpoint-db 只能配合 --pipeline v2/v3")
+        if args.multi_step and args.pipeline == "v0":
+            parser.error("--multi-step 只能配合 --pipeline v2/v3")
         if args.multi_step and args.max_context_chunks < args.top_k:
             parser.error("--max-context-chunks 不能小于 --top-k")
         if args.rerank_candidates < 1:
@@ -76,8 +77,8 @@ def main() -> None:
             parser.error("证据门槛、越权探针或引用检查不能与 --no-acl 同时开启")
         if args.rerank and args.rerank_candidates < args.top_k:
             parser.error("--rerank-candidates 不能小于 --top-k")
-        if args.pipeline == "v2" and (args.no_acl or args.rerank or args.citation_check):
-            parser.error("V2.0 不支持 --no-acl、--rerank 或 --citation-check")
+        if args.pipeline in ("v2", "v3") and (args.no_acl or args.rerank or args.citation_check):
+            parser.error("V2/V3 不支持 --no-acl、--rerank 或 --citation-check")
     try:
         settings = Settings()
         if args.command == "ask":
@@ -132,9 +133,11 @@ def main() -> None:
         user = UserIdentity(user_id=args.role, tenant_id="cxsim", groups=groups)
         request = QueryRequest(question=args.question, user=user, thread_id=args.thread_id)
         response, trace = (
+            run_v3(request, store, OpenAICompatLLMClient(settings), settings)
+            if args.pipeline == "v3" else
             run_v2(request, store, OpenAICompatLLMClient(settings), settings)
-            if args.pipeline == "v2"
-            else run_v0(request, store, OpenAICompatLLMClient(settings), settings)
+            if args.pipeline == "v2" else
+            run_v0(request, store, OpenAICompatLLMClient(settings), settings)
         )
         print(response.model_dump_json(indent=2))
         if args.show_trace:

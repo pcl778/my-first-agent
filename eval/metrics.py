@@ -287,6 +287,19 @@ def evaluate_case(
     result.route_ok = (
         trace.route_taken == case.expected_route if case.expected_route else None
     )
+    result.expected_route = case.expected_route
+    result.actual_route = trace.route_taken or None
+    result.unsafe_downgrade = (
+        result.actual_route == "v1" if case.expected_route == "v2" else None
+    )
+    result.safe_upgrade = (
+        result.actual_route == "v2" if case.expected_route == "v1" else None
+    )
+    attached = [
+        t.evidence_signals["tools_schema_attached"]
+        for t in traces if isinstance(t.evidence_signals.get("tools_schema_attached"), bool)
+    ]
+    result.tools_schema_attached = any(attached) if attached else None
     return result
 
 
@@ -327,6 +340,14 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
     ]
     false_refusal_cases = [r for r in results if r.false_refusal is not None]
     gate_cases = [r for r in results if r.gate_false_block is not None]
+    route_rows = [r for r in results if r.expected_route and r.actual_route]
+    confusion = {}
+    for row in route_rows:
+        key = f"{row.expected_route}->{row.actual_route}"
+        confusion[key] = confusion.get(key, 0) + 1
+    unsafe = [r.unsafe_downgrade for r in results if r.unsafe_downgrade is not None]
+    upgrades = [r.safe_upgrade for r in results if r.safe_upgrade is not None]
+    v1_rows = [r for r in results if r.actual_route == "v1" and r.tools_schema_attached is not None]
     return EvalReport(
         results=results,
         buckets=buckets,
@@ -396,6 +417,12 @@ def summarize(results: list[CaseEvalResult]) -> EvalReport:
         else None,
         budget_exceeded_rate=avg("budget_exceeded"),
         routing_accuracy=avg("route_ok"),
+        unsafe_downgrade_rate=fmean(unsafe) if unsafe else None,
+        safe_upgrade_rate=fmean(upgrades) if upgrades else None,
+        v1_zero_tool_schema_rate=(
+            fmean(not r.tools_schema_attached for r in v1_rows) if v1_rows else None
+        ),
+        route_confusion=confusion,
         clarification_repeat_violations=sum(
             r.clarification_repeat_violations for r in results
         ),

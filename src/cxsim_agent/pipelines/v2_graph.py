@@ -89,6 +89,12 @@ class AgentState(TypedDict, total=False):
     user_supplements: list[str]
     turn_history: list[dict[str, Any]]
     prior_chunk_ids: list[str]
+    resumed_from_clarification: bool
+    routed_path: str
+    router_reasons: list[str]
+    mount_calculator: bool
+    mount_clarification: bool
+    mount_multi_step: bool
 
 
 def _trace(state: AgentState, name: str) -> list[str]:
@@ -186,7 +192,7 @@ def _usage(state: AgentState, usage: Any, reasoning_tokens: int, started: float)
 
 
 def _citations(request: QueryRequest, hits: list[tuple[DocumentChunk, float]], text: str) -> list[Citation]:
-    refs = sorted({int(ref) for ref in re.findall(r"\[(\d+)\]", text)})
+    refs = sorted({int(ref) for ref in re.findall(r"[\[［](\d+)[\]］]", text)})
     return [
         Citation(ref_id=i, doc_id=chunk.meta.doc_id, title=chunk.meta.title,
                  version=chunk.meta.version, section=chunk.section, location=chunk.location,
@@ -212,6 +218,7 @@ def build_v2_graph(
     llm: LLMClient | None,
     settings: Settings,
     checkpointer=None,
+    adaptive_router: bool = False,
 ):
     persistent = checkpointer is not None
     chunk_cache: dict[str, DocumentChunk] = {}
@@ -297,12 +304,16 @@ def build_v2_graph(
             "tool_calls": [], "messages": [], "pending_tool_calls": [], "search_calls": 0,
             "calc_calls": 0, "seen_calcs": [], "agent_added_chunks": 0, "terminal_ready": False,
             "clarify_self_checked": False, "needs_clarify_self_check": False,
+            "routed_path": "", "router_reasons": [], "mount_calculator": False,
+            "mount_clarification": False, "mount_multi_step": False,
             "status": "rejected", "answer_text": REFUSAL if llm is not None else "",
             "citations": [], "missing_slots": [], "internal_reason": "", "retrieval_ms": 0.0,
             "generation_ms": 0.0, "audit_ms": 0.0, "hits": [], "acl_decisions": [],
             "evidence_signals": {}, "started_at": perf_counter(),
         }
-        return {**reset, **request_input(state), "user_data": request_data}
+        previous_awaiting = bool(state.get("awaiting_clarification"))
+        return {**reset, **request_input(state), "user_data": request_data,
+                "resumed_from_clarification": previous_awaiting}
 
     def retrieve(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
@@ -453,7 +464,61 @@ def build_v2_graph(
         }
 
 
+    def route_request(state: AgentState) -> dict[str, Any]:
+        from .v3_router import decide_route
+        request = request_for(state)
+        question = (
+            state.get("root_question") or request.question
+            if state.get("resumed_from_clarification")
+            else state.get("effective_question", request.question)
+        )
+        decision = decide_route(
+            question, hits_for(state), user=request.user, docs=getattr(store, "docs", ()),
+            awaiting_clarification=bool(state.get("resumed_from_clarification")),
+            scan_top_n=settings.agent.citation_hop_scan_top_n,
+        )
+        mount_calc = decision.mount_calculator and settings.agent.use_calculator
+        mount_clarify = decision.mount_clarification and settings.agent.use_clarification
+        mount_multi = decision.mount_multi_step and settings.agent.use_multi_step
+        mounted = []
+        if mount_multi and settings.agent.multi_step_mode == "agent_tool":
+            mounted.append("search_knowledge")
+        if mount_calc:
+            mounted.append("calculate")
+        if mount_clarify:
+            mounted.extend(("request_clarification", "escalate_to_human"))
+        signals = dict(state.get("evidence_signals", {}))
+        signals.update(
+            router_decision=decision.route,
+            router_reasons=",".join(decision.reasons),
+            mounted_tools=",".join(mounted),
+            tools_schema_attached=bool(mounted),
+        )
+        return {
+            "routed_path": decision.route, "router_reasons": list(decision.reasons),
+            "mount_calculator": mount_calc,
+            "mount_clarification": mount_clarify,
+            "mount_multi_step": mount_multi,
+            "evidence_signals": signals, "node_trace": _trace(state, "route_request"),
+        }
+
+    def adaptive_gate_route(state: AgentState) -> str:
+        if not state["evidence_signals"].get("gate_allow"):
+            return "post_reject_audit"
+        return "route_request" if llm is not None else "finalize"
+
+    def adaptive_route_request(state: AgentState) -> str:
+        if state.get("routed_path") == "v1":
+            return "agent_step"
+        return (
+            "expand_references"
+            if state.get("mount_multi_step") and settings.agent.multi_step_mode == "citation_hop"
+            else "agent_step"
+        )
+
     def gate_route(state: AgentState) -> str:
+        if adaptive_router:
+            return adaptive_gate_route(state)
         agent_tool = settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
         if llm is None:
             return "finalize" if agent_tool else ("expand_references" if settings.agent.use_multi_step else "finalize")
@@ -482,6 +547,20 @@ def build_v2_graph(
             settings.agent.use_multi_step
             and settings.agent.multi_step_mode == "agent_tool"
         ) or settings.agent.use_calculator or settings.agent.use_clarification
+        if adaptive_router and state.get("routed_path") == "v1":
+            prompt = _prompt(request, hits)
+            result = llm.chat([{"role": "user", "content": prompt}], tools=None, tool_choice=None) if hasattr(llm, "chat") else llm.generate(prompt)
+            text, usage, reasoning_tokens = result.text.strip(), result, getattr(result, "reasoning_tokens", 0)
+            common = {**_usage(state, usage, reasoning_tokens, started), "needs_clarify_self_check": False}
+            if common["total_tokens"] > settings.agent.token_budget:
+                return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
+                        "internal_reason": "budget_exceeded",
+                        "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"}}
+            if text == REFUSAL:
+                return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [], "internal_reason": "", "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "llm_rejected"}}
+            return {**common, "status": "answered", "answer_text": text, "citations": persist_models(_citations(request, hits, text)), "internal_reason": "", "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"}}
+        if adaptive_router:
+            agent_mode = True
         if agent_mode:
             messages = list(state.get("messages", []))
             signals = dict(state.get("evidence_signals", {}))
@@ -495,15 +574,16 @@ def build_v2_graph(
                 and state.get("steps", 0) + 1 < settings.agent.max_steps
             )
             can_calculate = (
-                settings.agent.use_calculator
+                (state.get("mount_calculator") if adaptive_router else settings.agent.use_calculator)
                 and state.get("calc_calls", 0) < settings.agent.max_calc_calls
                 and state.get("steps", 0) + 1 < settings.agent.max_steps
             )
             can_clarify = (
-                settings.agent.use_clarification
+                (state.get("mount_clarification") if adaptive_router else settings.agent.use_clarification)
                 and state.get("clarification_turns", 0) < settings.agent.max_clarify_turns
             )
-            can_escalate = settings.agent.use_clarification
+            can_escalate = state.get("mount_clarification") if adaptive_router else settings.agent.use_clarification
+
             active_tools = []
             if can_search:
                 active_tools.extend(SEARCH_TOOLS)
@@ -530,7 +610,8 @@ def build_v2_graph(
                     prompt += "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索。"
                 elif can_calculate:
                     prompt += "\n涉及比例、折让、封顶、报销或合计等数值运算时，请调用 calculate（可一次批量传入多项 items）获取精确十进制结果；纯概念、条款、权限或无需运算的问题请直接作答或拒答，不要调用计算器。"
-                if settings.agent.use_clarification:
+                if (state.get("mount_clarification") if adaptive_router else settings.agent.use_clarification):
+
                     prompt += "\n条件齐全直接回答；制度明确缺少必要参数或用户输入参数非法需核对时调用 request_clarification，先给出已确定结论并附 [n]；输入非法且制度要求不出金额时不要写任何金额数字，也不要复述单价金额。仅当制度原文明确要求转人工核定/处理时调用 escalate_to_human。知识库未收录或无权访问的资料仍只回复标准拒答文本，不要误追问或误转人工。"
                 messages = [{"role": "user", "content": prompt}]
 
@@ -698,7 +779,7 @@ def build_v2_graph(
             elif name == "calculate":
                 items = arguments.get("items")
                 fingerprint = _calc_fingerprint(items)
-                if not settings.agent.use_calculator:
+                if not (state.get("mount_calculator") if adaptive_router else settings.agent.use_calculator):
                     rejected, reason = True, "unknown_tool"
                 elif fingerprint in seen_calcs:
                     rejected, reason = True, "duplicate_calc"
@@ -722,7 +803,7 @@ def build_v2_graph(
                     if not content.startswith("计算请求无效"):
                         content = f"已拦截该计算请求（{reason}），未返回结果。"
             elif name == "request_clarification":
-                if not settings.agent.use_clarification:
+                if not (state.get("mount_clarification") if adaptive_router else settings.agent.use_clarification):
                     rejected, reason = True, "unknown_tool"
                 elif state.get("clarification_turns", 0) >= settings.agent.max_clarify_turns:
                     rejected, reason = True, "clarify_limit_reached"
@@ -758,7 +839,7 @@ def build_v2_graph(
                     if not content:
                         content = f"已拦截该追问请求（{reason}），请修正后重试。"
             elif name == "escalate_to_human":
-                if not settings.agent.use_clarification:
+                if not (state.get("mount_clarification") if adaptive_router else settings.agent.use_clarification):
                     rejected, reason = True, "unknown_tool"
                 else:
                     try:
@@ -874,6 +955,8 @@ def build_v2_graph(
             score_type="rrf" if settings.retrieval.use_bm25 else "cosine", use_rerank=False,
         )
         snapshot["generation"]["use_citation_check"] = False
+        if adaptive_router:
+            snapshot["agent"]["adaptive_router"] = True
         snapshot["agent"].pop("checkpoint_db_path", None)
         snapshot["agent"].update(
             use_multi_step=settings.agent.use_multi_step,
@@ -896,6 +979,8 @@ def build_v2_graph(
         tool_calls = restore_models(list(state.get("tool_calls", [])), ToolCallRecord)
         hits = hits_for(state)
         route = (
+            "reject" if adaptive_router and state.get("status") in ("rejected", "blocked") else
+            state.get("routed_path", "v2") if adaptive_router else
             "v2_3_b_sqlite_memory" if persistent else
             "v2_3_a_clarification" if settings.agent.use_clarification else
             "v2_2_calculator" if settings.agent.use_calculator else
@@ -905,6 +990,10 @@ def build_v2_graph(
         answer_text = state.get("answer_text", "")
         evidence_signals = dict(state.get("evidence_signals", {}))
         store_docs = getattr(store, "docs", None)
+        if adaptive_router:
+            evidence_signals.setdefault("router_decision", "reject" if state.get("status") in ("rejected", "blocked") else state.get("routed_path", "v2"))
+            evidence_signals["final_route"] = route
+            evidence_signals.setdefault("tools_schema_attached", False)
         if answer_text and store_docs:
             answer_text, redacted_ids = redact_unauthorized_doc_ids(
                 answer_text, request.user, store_docs
@@ -949,6 +1038,8 @@ def build_v2_graph(
     if persistent:
         graph.add_node("prepare_turn", prepare_turn)
     graph.add_node("retrieve", retrieve)
+    if adaptive_router:
+        graph.add_node("route_request", route_request)
     graph.add_node("evidence_gate", evidence_gate)
     graph.add_node("expand_references", expand_references)
     graph.add_node("agent_step", agent_step)
@@ -962,6 +1053,8 @@ def build_v2_graph(
         graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "evidence_gate")
     graph.add_conditional_edges("evidence_gate", gate_route)
+    if adaptive_router:
+        graph.add_conditional_edges("route_request", adaptive_route_request)
     graph.add_conditional_edges("expand_references", expand_route)
     graph.add_conditional_edges("agent_step", agent_route)
     graph.add_conditional_edges("tool_exec", tool_route)
@@ -976,6 +1069,7 @@ def run_v2(
     llm: LLMClient | None,
     settings: Settings,
     checkpointer=None,
+    adaptive_router: bool = False,
 ) -> tuple[PublicResponse, InternalTrace]:
     db_path = (settings.agent.checkpoint_db_path or "").strip() or None
     persistent = checkpointer is not None or db_path is not None
@@ -995,6 +1089,7 @@ def run_v2(
         awaiting_clarification=False, pending_missing_slots=[],
         root_question=request.question, effective_question=request.question,
         collected_slots={}, user_supplements=[], turn_history=[], prior_chunk_ids=[],
+        resumed_from_clarification=False,
     )
     if persistent:
         for key in ("request", "awaiting_clarification", "pending_missing_slots", "root_question",
@@ -1003,18 +1098,18 @@ def run_v2(
             state.pop(key, None)
     if checkpointer is not None:
         saver = checkpointer
-        result = build_v2_graph(store, llm, settings, checkpointer=saver).invoke(
+        result = build_v2_graph(store, llm, settings, checkpointer=saver, adaptive_router=adaptive_router).invoke(
             state, config={"configurable": {"thread_id": scoped_thread_id(request.user, request.thread_id)}}
         )
     elif db_path is not None:
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         with SqliteSaver.from_conn_string(db_path) as saver:
-            result = build_v2_graph(store, llm, settings, checkpointer=saver).invoke(
+            result = build_v2_graph(store, llm, settings, checkpointer=saver, adaptive_router=adaptive_router).invoke(
                 state, config={"configurable": {"thread_id": scoped_thread_id(request.user, request.thread_id)}}
             )
     else:
-        result = build_v2_graph(store, llm, settings).invoke(state)
+        result = build_v2_graph(store, llm, settings, adaptive_router=adaptive_router).invoke(state)
     if persistent:
         return PublicResponse.model_validate(result["response_data"]), InternalTrace.model_validate(result["trace_data"])
     return result["response"], result["trace"]
