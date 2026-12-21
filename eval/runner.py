@@ -483,6 +483,8 @@ def main(
         print(args.output_dir / f"{name}.md", args.output_dir / f"{name}.jsonl")
         return report
 
+    if not cases:
+        raise ValueError("评测集为空")
     rank_all = None
     if args.no_judge or args.retrieval_only:
         judge = None

@@ -83,8 +83,15 @@ def main() -> None:
             parser.error("--rerank-candidates 必须 >= 1")
         if args.acl_probe and not args.evidence_gate:
             parser.error("--acl-probe 需要同时指定 --evidence-gate")
-        if (args.evidence_gate or args.acl_probe or args.citation_check) and args.no_acl:
-            parser.error("证据门槛、越权探针或引用检查不能与 --no-acl 同时开启")
+        if (
+            args.bm25
+            or args.version_filter
+            or args.rerank
+            or args.evidence_gate
+            or args.acl_probe
+            or args.citation_check
+        ) and args.no_acl:
+            parser.error("--no-acl 不能与混合检索、重排、版本过滤或 V1.6/V1.7 开关同时开启")
         if args.rerank and args.rerank_candidates < args.top_k:
             parser.error("--rerank-candidates 不能小于 --top-k")
         if args.pipeline in ("v2", "v3") and (args.no_acl or args.rerank or args.citation_check):
