@@ -1,5 +1,16 @@
+import re
 from collections.abc import Sequence
 from typing import Any
+
+_UNTRIGGERED_CLARIFY_RE = re.compile(
+    r"(?:请(?:您)?(?:先)?(?:补充|提供|更正|核对(?:并(?:补充|更正))?)|"
+    r"(?:尚需|还需|仍需)(?:您)?(?:补充|提供|核对|更正))"
+)
+
+
+def looks_like_untriggered_clarification(text: str) -> bool:
+    """检测纯文本草稿是否正在要求用户补充/核对/更正参数却未调用追问工具。"""
+    return bool(text and _UNTRIGGERED_CLARIFY_RE.search(text))
 
 
 class ClarificationError(ValueError):
@@ -125,6 +136,7 @@ __all__ = [
     "ESCALATE_TOOLS",
     "STANDARD_SLOTS",
     "ClarificationError",
+    "looks_like_untriggered_clarification",
     "validate_clarification_args",
     "validate_escalation_args",
 ]

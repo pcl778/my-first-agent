@@ -9,7 +9,7 @@ from uuid import uuid4
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
-from ..acl import user_can_access
+from ..acl import redact_unauthorized_doc_ids, user_can_access
 from ..clients import LLMClient
 from ..config import Settings
 from ..retrieval.vector_store import VectorStore
@@ -29,6 +29,7 @@ from ..tools.clarification import (
     CLARIFY_TOOLS,
     ESCALATE_TOOLS,
     ClarificationError,
+    looks_like_untriggered_clarification,
     validate_clarification_args,
     validate_escalation_args,
 )
@@ -75,6 +76,8 @@ class AgentState(TypedDict, total=False):
     clarification_turns: int
     asked_slots: list[str]
     terminal_ready: bool
+    clarify_self_checked: bool
+    needs_clarify_self_check: bool
     current_question: str
     user_data: dict[str, Any]
     thread_id: str
@@ -293,6 +296,7 @@ def build_v2_graph(
             "total_tokens": 0, "reasoning_tokens": 0, "node_trace": ["prepare_turn"],
             "tool_calls": [], "messages": [], "pending_tool_calls": [], "search_calls": 0,
             "calc_calls": 0, "seen_calcs": [], "agent_added_chunks": 0, "terminal_ready": False,
+            "clarify_self_checked": False, "needs_clarify_self_check": False,
             "status": "rejected", "answer_text": REFUSAL if llm is not None else "",
             "citations": [], "missing_slots": [], "internal_reason": "", "retrieval_ms": 0.0,
             "generation_ms": 0.0, "audit_ms": 0.0, "hits": [], "acl_decisions": [],
@@ -468,6 +472,7 @@ def build_v2_graph(
             return {
                 "status": "rejected", "answer_text": REFUSAL, "citations": [],
                 "internal_reason": "budget_exceeded",
+                "needs_clarify_self_check": False,
                 "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"},
                 "node_trace": _trace(state, "agent_step"),
             }
@@ -539,7 +544,7 @@ def build_v2_graph(
             else:
                 result = llm.generate(messages[-1]["content"])
                 text, usage, reasoning_tokens = result.text.strip(), result, 0
-            common = _usage(state, usage, reasoning_tokens, started)
+            common = {**_usage(state, usage, reasoning_tokens, started), "needs_clarify_self_check": False}
             if common["total_tokens"] > settings.agent.token_budget:
                 return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
                         "internal_reason": "budget_exceeded",
@@ -555,6 +560,33 @@ def build_v2_graph(
                 })
                 return {**common, "messages": messages, "pending_tool_calls": calls,
                         "evidence_signals": signals}
+            if (
+                can_clarify
+                and hasattr(llm, "chat")
+                and text != REFUSAL
+                and not state.get("clarify_self_checked", False)
+                and common["steps"] < settings.agent.max_steps
+                and common["total_tokens"] < settings.agent.token_budget
+                and looks_like_untriggered_clarification(text)
+            ):
+                messages.append({"role": "assistant", "content": text})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "系统自检：你的草稿正在向用户要求补充或更正缺失/非法参数，但未调用 request_clarification 工具。"
+                        "若当前确实缺少必要条件或输入参数非法需先核对，请立即调用 request_clarification"
+                        "（填写标准 missing_slots，并保留已可确定的部分结论与 [n] 编号；若制度禁止输出金额，回复中不要出现任何金额数字）；"
+                        "若问题已可完整回答且无需追问，请直接输出完整最终答复。"
+                    ),
+                })
+                return {
+                    **common,
+                    "messages": messages,
+                    "pending_tool_calls": [],
+                    "clarify_self_checked": True,
+                    "needs_clarify_self_check": True,
+                    "evidence_signals": {**signals, "clarify_self_check_triggered": True},
+                }
             signals.update(
                 final_context_chunks=len(hits),
                 agent_search_calls=state.get("search_calls", 0),
@@ -773,6 +805,8 @@ def build_v2_graph(
     def agent_route(state: AgentState) -> str:
         if state.get("pending_tool_calls"):
             return "tool_exec"
+        if state.get("needs_clarify_self_check"):
+            return "agent_step"
         if state.get("internal_reason") == "" and state.get("status") == "rejected":
             return "post_reject_audit"
         return "finalize"
@@ -868,16 +902,25 @@ def build_v2_graph(
             "v2_1_b_agent_tool" if settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
             else "v2_1_a_citation_hop" if settings.agent.use_multi_step else "v2_0_graph"
         )
+        answer_text = state.get("answer_text", "")
+        evidence_signals = dict(state.get("evidence_signals", {}))
+        store_docs = getattr(store, "docs", None)
+        if answer_text and store_docs:
+            answer_text, redacted_ids = redact_unauthorized_doc_ids(
+                answer_text, request.user, store_docs
+            )
+            if redacted_ids:
+                evidence_signals["redacted_doc_ids_count"] = len(redacted_ids)
         response = PublicResponse(
             request_id=state["request_id"], status=state.get("status", "rejected"),
-            answer_text=state.get("answer_text", ""), citations=citations,
+            answer_text=answer_text, citations=citations,
             missing_slots=state.get("missing_slots", []),
         )
         trace = InternalTrace(
             request_id=state["request_id"], user_id=request.user.user_id,
             tenant_id=request.user.tenant_id, config_snapshot=snapshot,
             internal_reason=state.get("internal_reason", ""), route_taken=route,
-            llm_calls=state.get("llm_calls", 0), evidence_signals=state.get("evidence_signals", {}),
+            llm_calls=state.get("llm_calls", 0), evidence_signals=evidence_signals,
             retrieved_chunks=[ChunkHit(chunk_id=chunk.chunk_id, doc_id=chunk.meta.doc_id, score=score)
                              for chunk, score in hits], acl_decisions=acl_decisions,
             tool_calls=tool_calls, steps=state.get("steps", 0),
@@ -948,7 +991,8 @@ def run_v2(
         agent_added_chunks=0, status="rejected", answer_text=REFUSAL if llm is not None else "",
         citations=[], internal_reason="", retrieval_ms=0.0, generation_ms=0.0, audit_ms=0.0,
         started_at=perf_counter(), missing_slots=[], clarification_turns=0, asked_slots=[],
-        terminal_ready=False, awaiting_clarification=False, pending_missing_slots=[],
+        terminal_ready=False, clarify_self_checked=False, needs_clarify_self_check=False,
+        awaiting_clarification=False, pending_missing_slots=[],
         root_question=request.question, effective_question=request.question,
         collected_slots={}, user_supplements=[], turn_history=[], prior_chunk_ids=[],
     )
