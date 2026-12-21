@@ -1,10 +1,12 @@
 import json
 import re
 import unicodedata
+from pathlib import Path
 from time import perf_counter
 from typing import Any, TypedDict
 from uuid import uuid4
 
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 from ..acl import user_can_access
@@ -20,6 +22,7 @@ from ..schemas import (
     PublicResponse,
     QueryRequest,
     ToolCallRecord,
+    UserIdentity,
 )
 from ..tools.calculator import CalculatorError, evaluate_batch
 from ..tools.clarification import (
@@ -33,12 +36,12 @@ from .v0_naive import REFUSAL
 
 
 class AgentState(TypedDict, total=False):
-    """纯数据状态（不含不可序列化的客户端/存储句柄），便于后续接入 SQLite Checkpointer。"""
+    """运行状态。持久化路径只写 JSON 基本类型。"""
 
     request: QueryRequest
     request_id: str
-    hits: list[tuple[DocumentChunk, float]]
-    acl_decisions: list[AclDecision]
+    hits: list[dict[str, Any]] | list[tuple[DocumentChunk, float]]
+    acl_decisions: list[dict[str, Any]] | list[AclDecision]
     q_vec: list[list[float]] | None
     evidence_signals: dict[str, float | bool | str | None]
     steps: int
@@ -48,16 +51,19 @@ class AgentState(TypedDict, total=False):
     total_tokens: int
     reasoning_tokens: int
     node_trace: list[str]
-    tool_calls: list[ToolCallRecord]
+    tool_calls: list[dict[str, Any]] | list[ToolCallRecord]
     status: str
     answer_text: str
-    citations: list[Citation]
+    citations: list[dict[str, Any]] | list[Citation]
     internal_reason: str
     retrieval_ms: float
     generation_ms: float
     audit_ms: float
     started_at: float
-    response: PublicResponse
+    response: PublicResponse | dict[str, Any]
+    response_data: dict[str, Any]
+    trace: InternalTrace | dict[str, Any]
+    trace_data: dict[str, Any]
     messages: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, Any]]
     search_calls: int
@@ -69,7 +75,16 @@ class AgentState(TypedDict, total=False):
     clarification_turns: int
     asked_slots: list[str]
     terminal_ready: bool
-    trace: InternalTrace
+    current_question: str
+    user_data: dict[str, Any]
+    thread_id: str
+    root_question: str
+    effective_question: str
+    awaiting_clarification: bool
+    pending_missing_slots: list[str]
+    collected_slots: dict[str, str]
+    user_supplements: list[str]
+    turn_history: list[dict[str, Any]]
 
 
 def _trace(state: AgentState, name: str) -> list[str]:
@@ -177,26 +192,129 @@ def _citations(request: QueryRequest, hits: list[tuple[DocumentChunk, float]], t
     ]
 
 
+def scoped_thread_id(user: UserIdentity, thread_id: str) -> str:
+    return f"{user.tenant_id}::{user.user_id}::{thread_id}"
+
+
+def _json_hits(hits: list[tuple[DocumentChunk, float]]) -> list[dict[str, Any]]:
+    return [
+        {"chunk_id": chunk.chunk_id, "doc_id": chunk.meta.doc_id, "score": float(score)}
+        for chunk, score in hits
+    ]
+
+
 def build_v2_graph(
     store: VectorStore,
     llm: LLMClient | None,
     settings: Settings,
+    checkpointer=None,
 ):
+    persistent = checkpointer is not None
+    chunk_cache: dict[str, DocumentChunk] = {}
+    run_cache: dict[str, Any] = {}
+
+    def request_for(state: AgentState) -> QueryRequest:
+        request = state.get("request")
+        if request is not None:
+            return request
+        data = state["user_data"]
+        question = state.get("effective_question") or state.get("current_question", "")
+        return QueryRequest(question=question, user=data, thread_id=state["thread_id"])
+
+    def hits_for(state: AgentState) -> list[tuple[DocumentChunk, float]]:
+        hits = state.get("hits", [])
+        if not persistent:
+            return hits  # type: ignore[return-value]
+        return [
+            (chunk_cache[item["chunk_id"]], float(item["score"]))
+            for item in hits
+            if item["chunk_id"] in chunk_cache
+        ]
+
+    def persist_hits(hits: list[tuple[DocumentChunk, float]]) -> list[dict[str, Any]]:
+        if not persistent:
+            return hits  # type: ignore[return-value]
+        for chunk, _ in hits:
+            chunk_cache[chunk.chunk_id] = chunk
+        return _json_hits(hits)
+
+    def persist_models(values: list[Any]) -> list[Any]:
+        if not persistent:
+            return values
+        return [
+            value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+            for value in values
+        ]
+
+    def restore_models(values: list[Any], model: Any) -> list[Any]:
+        if not persistent:
+            return values
+        return [
+            value if isinstance(value, model) else model.model_validate(value)
+            for value in values
+        ]
+
+    def request_input(state: AgentState) -> dict[str, Any]:
+        if not persistent:
+            return {}
+        previous_awaiting = bool(state.get("awaiting_clarification"))
+        current = state.get("current_question", "")
+        if previous_awaiting:
+            root = state.get("root_question", current)
+            supplements = [*state.get("user_supplements", []), current]
+            collected = dict(state.get("collected_slots", {}))
+            missing = state.get("pending_missing_slots", [])
+            collected[missing[0] if len(missing) == 1 else ",".join(missing) or "supplement"] = current
+            effective = f"{root}\n用户补充信息：{'；'.join(supplements)}"
+            return {
+                "root_question": root, "effective_question": effective,
+                "user_supplements": supplements, "collected_slots": collected,
+                "asked_slots": list(state.get("asked_slots", [])),
+                "clarification_turns": state.get("clarification_turns", 0),
+                "turn_history": list(state.get("turn_history", [])),
+                "awaiting_clarification": False, "pending_missing_slots": [],
+                "seen_queries": [_norm_query(effective)],
+            }
+        return {
+            "root_question": current, "effective_question": current,
+            "user_supplements": [], "collected_slots": {}, "asked_slots": [],
+            "clarification_turns": 0, "turn_history": [],
+            "awaiting_clarification": False, "pending_missing_slots": [],
+            "seen_queries": [_norm_query(current)],
+        }
+
+    def prepare_turn(state: AgentState) -> dict[str, Any]:
+        request_data = state.get("user_data", {})
+        reset = {
+            "steps": 0, "llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+            "total_tokens": 0, "reasoning_tokens": 0, "node_trace": ["prepare_turn"],
+            "tool_calls": [], "messages": [], "pending_tool_calls": [], "search_calls": 0,
+            "calc_calls": 0, "seen_calcs": [], "agent_added_chunks": 0, "terminal_ready": False,
+            "status": "rejected", "answer_text": REFUSAL if llm is not None else "",
+            "citations": [], "missing_slots": [], "internal_reason": "", "retrieval_ms": 0.0,
+            "generation_ms": 0.0, "audit_ms": 0.0, "hits": [], "acl_decisions": [],
+            "evidence_signals": {}, "started_at": perf_counter(),
+        }
+        return {**reset, **request_input(state), "user_data": request_data}
+
     def retrieve(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
-        request = state["request"]
+        request = request_for(state)
+        question = state.get("effective_question", request.question)
         hits, decisions, signals, q_vec = store.search_with_signals(
-            request.question,
+            question,
             request.user,
             top_k=settings.retrieval.top_k,
             acl_prefilter=True,
             use_version_filter=settings.retrieval.use_version_filter,
             use_bm25=settings.retrieval.use_bm25,
         )
+        if persistent:
+            run_cache[state["request_id"]] = q_vec
         return {
-            "hits": hits,
-            "acl_decisions": decisions,
-            "q_vec": q_vec,
+            "hits": persist_hits(hits),
+            "acl_decisions": persist_models(decisions),
+            "q_vec": None if persistent else q_vec,
             "evidence_signals": {
                 "auth_max_cosine": signals.auth_max_cosine,
                 "auth_max_coverage": signals.auth_max_coverage,
@@ -225,8 +343,9 @@ def build_v2_graph(
 
     def expand_references(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
-        request = state["request"]
-        initial_hits = state.get("hits", [])
+        request = request_for(state)
+        question = state.get("effective_question", request.question)
+        initial_hits = hits_for(state)
         scan_hits = initial_hits[: settings.agent.citation_hop_scan_top_n]
         candidate_refs = list(dict.fromkeys(
             ref
@@ -245,9 +364,9 @@ def build_v2_graph(
         if missing_refs and budget_left > 0:
             added_hits, skipped_doc_ids = store.fetch_chunks_by_doc_ids(
                 missing_refs,
-                request.question,
+                question,
                 request.user,
-                state.get("q_vec"),
+                state.get("q_vec") if not persistent else run_cache.get(state["request_id"]),
                 use_version_filter=settings.retrieval.use_version_filter,
                 use_bm25=settings.retrieval.use_bm25,
                 exclude_chunk_ids={chunk.chunk_id for chunk, _ in initial_hits},
@@ -282,8 +401,8 @@ def build_v2_graph(
                 )
             )
         return {
-            "hits": merged_hits,
-            "tool_calls": tool_calls,
+            "hits": persist_hits(merged_hits),
+            "tool_calls": persist_models(tool_calls),
             "evidence_signals": signals,
             "retrieval_ms": state.get("retrieval_ms", 0.0)
             + (perf_counter() - started) * 1000,
@@ -314,7 +433,7 @@ def build_v2_graph(
                 "node_trace": _trace(state, "agent_step"),
             }
         started = perf_counter()
-        request, hits = state["request"], state.get("hits", [])
+        request, hits = request_for(state), hits_for(state)
         agent_mode = (
             settings.agent.use_multi_step
             and settings.agent.multi_step_mode == "agent_tool"
@@ -352,6 +471,15 @@ def build_v2_graph(
                 active_tools.extend(ESCALATE_TOOLS)
             if not messages:
                 prompt = _prompt(request, hits)
+                if state.get("user_supplements"):
+                    prompt = (
+                        "原始问题：" + state.get("root_question", request.question)
+                        + "\n用户补充信息：" + "；".join(state.get("user_supplements", []))
+                        + "\n已收集槽位：" + json.dumps(state.get("collected_slots", {}), ensure_ascii=False)
+                        + "\n已询问过的槽位（严禁重复追问）：" + json.dumps(state.get("asked_slots", []), ensure_ascii=False)
+                        + "\n请结合以上全部信息直接作答。若仍缺少其他未问过的必要条件，可继续追问，但不得重复追问已询问槽位。\n"
+                        + prompt
+                    )
                 if can_search and can_calculate:
                     prompt += "\n若资料缺少必要的对照表、字典、条款或关联章节，可调用只读 search_knowledge 继续检索；涉及比例、折让、封顶、报销或合计等数值运算时，请调用 calculate 获取精确十进制结果。"
                 elif can_search:
@@ -399,7 +527,7 @@ def build_v2_graph(
                 return {**common, "messages": messages, "status": "rejected", "answer_text": REFUSAL,
                         "citations": [], "internal_reason": "", "evidence_signals": signals}
             return {**common, "messages": messages, "status": "answered", "answer_text": text,
-                    "citations": _citations(request, hits, text), "internal_reason": "",
+                    "citations": persist_models(_citations(request, hits, text)), "internal_reason": "",
                     "evidence_signals": signals}
 
         prompt = _prompt(request, hits)
@@ -436,16 +564,16 @@ def build_v2_graph(
             return {**common, "status": "rejected", "answer_text": REFUSAL, "citations": [],
                     "internal_reason": "", "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "llm_rejected"}}
         return {**common, "status": "answered", "answer_text": text,
-                "citations": _citations(request, hits, text), "internal_reason": "",
+                "citations": persist_models(_citations(request, hits, text)), "internal_reason": "",
                 "evidence_signals": {**state.get("evidence_signals", {}), "probe_source": "none"}}
 
     def tool_exec(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
-        request = state["request"]
-        hits = list(state.get("hits", []))
-        seen = list(state.get("seen_queries", [])) or [_norm_query(request.question)]
+        request = request_for(state)
+        hits = list(hits_for(state))
+        seen = list(state.get("seen_queries", [])) or [_norm_query(state.get("effective_question", request.question))]
         seen_calcs = list(state.get("seen_calcs", []))
-        records = list(state.get("tool_calls", []))
+        records = restore_models(list(state.get("tool_calls", [])), ToolCallRecord)
         messages = list(state.get("messages", []))
         search_calls = state.get("search_calls", 0)
         calc_calls = state.get("calc_calls", 0)
@@ -473,7 +601,7 @@ def build_v2_graph(
                         rejected, reason = True, "context_budget_full"
                     else:
                         added = store.search_subquery(
-                            query, version_context=request.question, user=request.user,
+                            query, version_context=state.get("effective_question", request.question), user=request.user,
                             top_k=min(settings.agent.subquery_top_k, budget_left),
                             use_version_filter=settings.retrieval.use_version_filter,
                             use_bm25=settings.retrieval.use_bm25,
@@ -536,7 +664,7 @@ def build_v2_graph(
                         rejected, reason = True, "invalid_clarification"
                         content = str(exc)
                     else:
-                        citations = _citations(request, hits, message)
+                        citations = persist_models(_citations(request, hits, message))
                         result_payload = {"rejected": False, "reason": "", "missing_slots": slots}
                         content = "追问已收口。"
                         terminal_update = {
@@ -545,6 +673,12 @@ def build_v2_graph(
                             "internal_reason": "need_clarification",
                             "clarification_turns": state.get("clarification_turns", 0) + 1,
                             "asked_slots": list(dict.fromkeys([*state.get("asked_slots", []), *slots])),
+                            "awaiting_clarification": True, "pending_missing_slots": slots,
+                            "turn_history": [*state.get("turn_history", []), {
+                                "turn": len(state.get("turn_history", [])) + 1,
+                                "user": state.get("current_question", request.question),
+                                "assistant": message, "missing_slots": slots,
+                            }],
                             "terminal_ready": True,
                         }
                 if rejected:
@@ -561,7 +695,7 @@ def build_v2_graph(
                         rejected, reason = True, "invalid_escalation"
                         content = str(exc)
                     else:
-                        citations = _citations(request, hits, message)
+                        citations = persist_models(_citations(request, hits, message))
                         result_payload = {"rejected": False, "reason": reason_text}
                         content = "转人工已收口。"
                         terminal_update = {
@@ -588,7 +722,7 @@ def build_v2_graph(
             "agent_added_chunks": added_total,
             "calc_calls": calc_calls,
         }
-        return {"hits": hits, "tool_calls": records, "messages": messages, "pending_tool_calls": [],
+        return {"hits": persist_hits(hits), "tool_calls": persist_models(records), "messages": messages, "pending_tool_calls": [],
                 "search_calls": search_calls, "seen_queries": seen, "calc_calls": calc_calls,
                 "seen_calcs": seen_calcs, "agent_added_chunks": added_total,
                 **terminal_update,
@@ -608,14 +742,14 @@ def build_v2_graph(
 
     def post_reject_audit(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
-        request = state["request"]
+        request = request_for(state)
         signals = dict(state.get("evidence_signals", {}))
         source = signals.get("probe_source") or "gate_rejected"
         internal_reason = "no_evidence"
         if settings.retrieval.use_acl_probe:
             denied = store.probe_denied(
-                request.question,
-                state.get("q_vec"),
+                state.get("effective_question", request.question),
+                run_cache.get(state["request_id"]) if persistent else state.get("q_vec"),
                 request.user,
                 use_version_filter=settings.retrieval.use_version_filter,
             )
@@ -655,12 +789,11 @@ def build_v2_graph(
     def finalize(state: AgentState) -> dict[str, Any]:
         snapshot = settings.safe_snapshot()
         snapshot["retrieval"].update(
-            top_k=settings.retrieval.top_k,
-            acl_prefilter=True,
-            score_type="rrf" if settings.retrieval.use_bm25 else "cosine",
-            use_rerank=False,
+            top_k=settings.retrieval.top_k, acl_prefilter=True,
+            score_type="rrf" if settings.retrieval.use_bm25 else "cosine", use_rerank=False,
         )
         snapshot["generation"]["use_citation_check"] = False
+        snapshot["agent"].pop("checkpoint_db_path", None)
         snapshot["agent"].update(
             use_multi_step=settings.agent.use_multi_step,
             multi_step_mode=settings.agent.multi_step_mode,
@@ -673,56 +806,52 @@ def build_v2_graph(
             max_clarify_turns=settings.agent.max_clarify_turns,
             use_calculator=settings.agent.use_calculator,
         )
+        if persistent:
+            snapshot["agent"].update(checkpoint_enabled=True, checkpoint_backend="sqlite")
         elapsed = (perf_counter() - state["started_at"]) * 1000
+        request = request_for(state)
+        citations = restore_models(list(state.get("citations", [])), Citation)
+        acl_decisions = restore_models(list(state.get("acl_decisions", [])), AclDecision)
+        tool_calls = restore_models(list(state.get("tool_calls", [])), ToolCallRecord)
+        hits = hits_for(state)
+        route = (
+            "v2_3_b_sqlite_memory" if persistent else
+            "v2_3_a_clarification" if settings.agent.use_clarification else
+            "v2_2_calculator" if settings.agent.use_calculator else
+            "v2_1_b_agent_tool" if settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
+            else "v2_1_a_citation_hop" if settings.agent.use_multi_step else "v2_0_graph"
+        )
         response = PublicResponse(
-            request_id=state["request_id"],
-            status=state.get("status", "rejected"),
-            answer_text=state.get("answer_text", ""),
-            citations=state.get("citations", []),
+            request_id=state["request_id"], status=state.get("status", "rejected"),
+            answer_text=state.get("answer_text", ""), citations=citations,
             missing_slots=state.get("missing_slots", []),
         )
         trace = InternalTrace(
-            request_id=state["request_id"],
-            user_id=state["request"].user.user_id,
-            tenant_id=state["request"].user.tenant_id,
-            config_snapshot=snapshot,
-            internal_reason=state.get("internal_reason", ""),
-            route_taken=(
-                "v2_3_a_clarification" if settings.agent.use_clarification else
-                "v2_2_calculator" if settings.agent.use_calculator else
-                "v2_1_b_agent_tool"
-                if settings.agent.use_multi_step and settings.agent.multi_step_mode == "agent_tool"
-                else "v2_1_a_citation_hop" if settings.agent.use_multi_step else "v2_0_graph"
-            ),
-            llm_calls=state.get("llm_calls", 0),
-            evidence_signals=state.get("evidence_signals", {}),
-            retrieved_chunks=[
-                ChunkHit(chunk_id=chunk.chunk_id, doc_id=chunk.meta.doc_id, score=score)
-                for chunk, score in state.get("hits", [])
-            ],
-            acl_decisions=state.get("acl_decisions", []),
-            tool_calls=state.get("tool_calls", []),
-            steps=state.get("steps", 0),
+            request_id=state["request_id"], user_id=request.user.user_id,
+            tenant_id=request.user.tenant_id, config_snapshot=snapshot,
+            internal_reason=state.get("internal_reason", ""), route_taken=route,
+            llm_calls=state.get("llm_calls", 0), evidence_signals=state.get("evidence_signals", {}),
+            retrieved_chunks=[ChunkHit(chunk_id=chunk.chunk_id, doc_id=chunk.meta.doc_id, score=score)
+                             for chunk, score in hits], acl_decisions=acl_decisions,
+            tool_calls=tool_calls, steps=state.get("steps", 0),
             clarification_turns=state.get("clarification_turns", 0),
             node_trace=_trace(state, "finalize"),
-            token_usage={
-                "rerank_input_tokens": 0,
-                "prompt_tokens": state.get("prompt_tokens", 0),
-                "completion_tokens": state.get("completion_tokens", 0),
-                "total_tokens": state.get("total_tokens", 0),
-                "reasoning_tokens": state.get("reasoning_tokens", 0),
-            },
-            latency_ms={
-                "retrieval_ms": state.get("retrieval_ms", 0.0),
-                "rerank_ms": 0.0,
-                "generation_ms": state.get("generation_ms", 0.0),
-                "audit_ms": state.get("audit_ms", 0.0),
-                "total_ms": elapsed,
-            },
+            token_usage={"rerank_input_tokens": 0, "prompt_tokens": state.get("prompt_tokens", 0),
+                         "completion_tokens": state.get("completion_tokens", 0),
+                         "total_tokens": state.get("total_tokens", 0),
+                         "reasoning_tokens": state.get("reasoning_tokens", 0)},
+            latency_ms={"retrieval_ms": state.get("retrieval_ms", 0.0), "rerank_ms": 0.0,
+                        "generation_ms": state.get("generation_ms", 0.0),
+                        "audit_ms": state.get("audit_ms", 0.0), "total_ms": elapsed},
         )
+        if persistent:
+            return {"response_data": response.model_dump(mode="json"),
+                    "trace_data": trace.model_dump(mode="json"), "node_trace": trace.node_trace}
         return {"response": response, "trace": trace, "node_trace": trace.node_trace}
 
     graph = StateGraph(AgentState)
+    if persistent:
+        graph.add_node("prepare_turn", prepare_turn)
     graph.add_node("retrieve", retrieve)
     graph.add_node("evidence_gate", evidence_gate)
     graph.add_node("expand_references", expand_references)
@@ -730,7 +859,11 @@ def build_v2_graph(
     graph.add_node("tool_exec", tool_exec)
     graph.add_node("post_reject_audit", post_reject_audit)
     graph.add_node("finalize", finalize)
-    graph.add_edge(START, "retrieve")
+    if persistent:
+        graph.add_edge(START, "prepare_turn")
+        graph.add_edge("prepare_turn", "retrieve")
+    else:
+        graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "evidence_gate")
     graph.add_conditional_edges("evidence_gate", gate_route)
     graph.add_conditional_edges("expand_references", expand_route)
@@ -738,7 +871,7 @@ def build_v2_graph(
     graph.add_conditional_edges("tool_exec", tool_route)
     graph.add_edge("post_reject_audit", "finalize")
     graph.add_edge("finalize", END)
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 def run_v2(
@@ -746,37 +879,45 @@ def run_v2(
     store: VectorStore,
     llm: LLMClient | None,
     settings: Settings,
+    checkpointer=None,
 ) -> tuple[PublicResponse, InternalTrace]:
+    db_path = (settings.agent.checkpoint_db_path or "").strip() or None
+    persistent = checkpointer is not None or db_path is not None
     state = AgentState(
-        request=request,
+        request=request if not persistent else None,
         request_id=uuid4().hex,
-        steps=0,
-        llm_calls=0,
-        prompt_tokens=0,
-        completion_tokens=0,
-        total_tokens=0,
-        reasoning_tokens=0,
-        node_trace=[],
-        tool_calls=[],
-        messages=[],
-        pending_tool_calls=[],
-        search_calls=0,
-        seen_queries=[_norm_query(request.question)],
-        calc_calls=0,
-        seen_calcs=[],
-        agent_added_chunks=0,
-        status="rejected",
-        answer_text=REFUSAL if llm is not None else "",
-        citations=[],
-        internal_reason="",
-        retrieval_ms=0.0,
-        generation_ms=0.0,
-        audit_ms=0.0,
-        started_at=perf_counter(),
-        missing_slots=[],
-        clarification_turns=0,
-        asked_slots=[],
-        terminal_ready=False,
+        current_question=request.question if persistent else None,
+        user_data=request.user.model_dump(mode="json") if persistent else None,
+        thread_id=request.thread_id if persistent else None,
+        steps=0, llm_calls=0, prompt_tokens=0, completion_tokens=0, total_tokens=0,
+        reasoning_tokens=0, node_trace=[], tool_calls=[], messages=[], pending_tool_calls=[],
+        search_calls=0, seen_queries=[_norm_query(request.question)], calc_calls=0, seen_calcs=[],
+        agent_added_chunks=0, status="rejected", answer_text=REFUSAL if llm is not None else "",
+        citations=[], internal_reason="", retrieval_ms=0.0, generation_ms=0.0, audit_ms=0.0,
+        started_at=perf_counter(), missing_slots=[], clarification_turns=0, asked_slots=[],
+        terminal_ready=False, awaiting_clarification=False, pending_missing_slots=[],
+        root_question=request.question, effective_question=request.question,
+        collected_slots={}, user_supplements=[], turn_history=[],
     )
-    result = build_v2_graph(store, llm, settings).invoke(state)
+    if persistent:
+        for key in ("request", "awaiting_clarification", "pending_missing_slots", "root_question",
+                    "effective_question", "collected_slots", "user_supplements", "asked_slots",
+                    "clarification_turns", "turn_history"):
+            state.pop(key, None)
+    if checkpointer is not None:
+        saver = checkpointer
+        result = build_v2_graph(store, llm, settings, checkpointer=saver).invoke(
+            state, config={"configurable": {"thread_id": scoped_thread_id(request.user, request.thread_id)}}
+        )
+    elif db_path is not None:
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        with SqliteSaver.from_conn_string(db_path) as saver:
+            result = build_v2_graph(store, llm, settings, checkpointer=saver).invoke(
+                state, config={"configurable": {"thread_id": scoped_thread_id(request.user, request.thread_id)}}
+            )
+    else:
+        result = build_v2_graph(store, llm, settings).invoke(state)
+    if persistent:
+        return PublicResponse.model_validate(result["response_data"]), InternalTrace.model_validate(result["trace_data"])
     return result["response"], result["trace"]

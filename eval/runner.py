@@ -330,6 +330,7 @@ def main(
     parser.add_argument("--no-judge", action="store_true", help="仅关闭语义评审")
     parser.add_argument("--output-dir", type=Path, default=Path("eval/reports"))
     parser.add_argument("--run-name")
+    parser.add_argument("--checkpoint-db", type=str, default=None)
     args = parser.parse_args(argv)
     if args.top_k < 1:
         parser.error("--top-k 必须 >= 1")
@@ -341,6 +342,8 @@ def main(
         parser.error("--max-calc-calls 必须在 1 到 5 之间")
     if args.calculator and args.pipeline != "v2":
         parser.error("--calculator 只能配合 --pipeline v2")
+    if args.checkpoint_db and args.pipeline != "v2":
+        parser.error("--checkpoint-db 只能配合 --pipeline v2")
     if args.clarification and args.pipeline != "v2":
         parser.error("--clarification 只能配合 --pipeline v2")
     if args.multi_step and args.pipeline != "v2":
@@ -454,6 +457,7 @@ def main(
         settings.agent.use_calculator = args.calculator
         settings.agent.use_clarification = args.clarification
         settings.agent.max_calc_calls = args.max_calc_calls
+        settings.agent.checkpoint_db_path = args.checkpoint_db
         if args.no_acl:
             print("警告：ACL 已关闭，模拟受限内容可能发给生成模型。", file=sys.stderr)
         pipeline, rank_all = (
@@ -486,6 +490,7 @@ def main(
         f" · max_search_calls={args.max_search_calls}"
         f" · use_calculator={args.calculator} · max_calc_calls={args.max_calc_calls}"
         f" · use_clarification={args.clarification}"
+        f" · sqlite_memory={bool(args.checkpoint_db)}"
     )
     write_report(
         report,

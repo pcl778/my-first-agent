@@ -49,6 +49,7 @@ class AgentConfig(BaseModel):
     citation_hop_scan_top_n: int = Field(default=3, ge=1, le=10)
     max_search_calls: int = Field(default=2, ge=1, le=5)
     subquery_top_k: int = Field(default=3, ge=1, le=6)
+    checkpoint_db_path: str | None = None
 
 
 class Settings(BaseSettings):

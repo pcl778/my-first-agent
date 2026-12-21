@@ -37,6 +37,8 @@ def main() -> None:
     ask.add_argument("--rerank", action=argparse.BooleanOptionalAction)
     ask.add_argument("--rerank-candidates", type=int, default=10)
     ask.add_argument("--show-trace", action="store_true")
+    ask.add_argument("--thread-id", default="cli")
+    ask.add_argument("--checkpoint-db", type=str, default=None)
     ask.add_argument("--top-k", type=int, default=5)
     ask.add_argument("--multi-step", action="store_true")
     ask.add_argument("--multi-step-mode", choices=["citation_hop", "agent_tool"], default="citation_hop")
@@ -60,6 +62,8 @@ def main() -> None:
             parser.error("--calculator 只能配合 --pipeline v2")
         if args.clarification and args.pipeline != "v2":
             parser.error("--clarification 只能配合 --pipeline v2")
+        if args.checkpoint_db and args.pipeline != "v2":
+            parser.error("--checkpoint-db 只能配合 --pipeline v2")
         if args.multi_step and args.pipeline != "v2":
             parser.error("--multi-step 只能配合 --pipeline v2")
         if args.multi_step and args.max_context_chunks < args.top_k:
@@ -94,6 +98,7 @@ def main() -> None:
             settings.agent.use_calculator = args.calculator
             settings.agent.use_clarification = args.clarification
             settings.agent.max_calc_calls = args.max_calc_calls
+            settings.agent.checkpoint_db_path = args.checkpoint_db
             if args.no_acl and (
                 settings.retrieval.use_bm25
                 or settings.retrieval.use_version_filter
@@ -125,7 +130,7 @@ def main() -> None:
             )
         groups = ["staff"] if args.role == "staff" else ["staff", args.role]
         user = UserIdentity(user_id=args.role, tenant_id="cxsim", groups=groups)
-        request = QueryRequest(question=args.question, user=user, thread_id="cli")
+        request = QueryRequest(question=args.question, user=user, thread_id=args.thread_id)
         response, trace = (
             run_v2(request, store, OpenAICompatLLMClient(settings), settings)
             if args.pipeline == "v2"
