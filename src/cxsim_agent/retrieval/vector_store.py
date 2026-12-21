@@ -128,6 +128,7 @@ class VectorStore:
         acl_prefilter: bool = True,
         use_version_filter: bool = False,
         use_bm25: bool = False,
+        version_context: str | None = None,
     ) -> tuple[
         list[tuple[DocumentChunk, float]],
         list[AclDecision],
@@ -138,7 +139,12 @@ class VectorStore:
         ids = {c.meta.doc_id for c in allowed}
         if use_version_filter:
             candidate_docs = [doc for doc in self.docs if doc.doc_id in ids]
-            ids = {doc.doc_id for doc in select_effective_docs(candidate_docs, question)}
+            ids = {
+                doc.doc_id
+                for doc in select_effective_docs(
+                    candidate_docs, version_context or question
+                )
+            }
         eligible = [c for c in allowed if c.meta.doc_id in ids]
         if not eligible:
             return [], decisions, RetrievalSignals(), None
@@ -180,6 +186,7 @@ class VectorStore:
         use_bm25: bool = False,
         exclude_chunk_ids: set[str] | None = None,
         max_chunks: int = 4,
+        version_context: str | None = None,
     ) -> tuple[list[tuple[DocumentChunk, float]], list[str]]:
         ordered_doc_ids = list(dict.fromkeys(doc_ids))
         if not ordered_doc_ids or max_chunks <= 0:
@@ -201,7 +208,10 @@ class VectorStore:
                 doc for doc in self.docs if doc.doc_id in valid_doc_ids
             ]
             effective_ids = {
-                doc.doc_id for doc in select_effective_docs(candidate_docs, question)
+                doc.doc_id
+                for doc in select_effective_docs(
+                    candidate_docs, version_context or question
+                )
             }
             skipped_doc_ids.extend(
                 doc_id for doc_id in ordered_doc_ids
@@ -302,12 +312,60 @@ class VectorStore:
             if chunk.chunk_id not in excluded and user_can_access(user, chunk.meta)
         ]
 
+    def revalidate_chunks_by_ids(
+        self,
+        chunk_ids: Sequence[str],
+        user: UserIdentity,
+        *,
+        version_context: str = "",
+        use_version_filter: bool = False,
+        exclude_chunk_ids: set[str] | None = None,
+        max_chunks: int | None = None,
+    ) -> tuple[list[tuple[DocumentChunk, float]], list[str]]:
+        """按当前用户权限与业务日期实时复核上一轮切片 ID。"""
+        ordered_ids = list(dict.fromkeys(chunk_ids))
+        excluded = exclude_chunk_ids or set()
+        if not ordered_ids or (max_chunks is not None and max_chunks <= 0):
+            return [], []
+        authorized: list[DocumentChunk] = []
+        dropped_ids: list[str] = []
+        for cid in ordered_ids:
+            if cid in excluded:
+                continue
+            chunk = self.chunks.get(cid)
+            if chunk is None or not user_can_access(user, chunk.meta):
+                dropped_ids.append(cid)
+                continue
+            authorized.append(chunk)
+        valid_doc_ids = {chunk.meta.doc_id for chunk in authorized}
+        if use_version_filter and valid_doc_ids:
+            candidate_docs = [doc for doc in self.docs if doc.doc_id in valid_doc_ids]
+            effective_ids = {
+                doc.doc_id for doc in select_effective_docs(candidate_docs, version_context)
+            }
+            kept: list[DocumentChunk] = []
+            for chunk in authorized:
+                if chunk.meta.doc_id in effective_ids:
+                    kept.append(chunk)
+                else:
+                    dropped_ids.append(chunk.chunk_id)
+            authorized = kept
+        if max_chunks is not None:
+            authorized = authorized[:max_chunks]
+        reused = [
+            (chunk, 0.0)
+            for chunk in authorized
+            if chunk.chunk_id not in excluded and user_can_access(user, chunk.meta)
+        ]
+        return reused, dropped_ids
+
     def probe_denied(
         self,
         question: str,
         q_vec: list[list[float]] | None,
         user: UserIdentity,
         use_version_filter: bool = False,
+        version_context: str | None = None,
     ) -> dict[str, float]:
         denied = [
             c
@@ -317,7 +375,7 @@ class VectorStore:
         ]
         if use_version_filter:
             docs = select_effective_docs(
-                list({c.meta for c in denied}), question
+                list({c.meta for c in denied}), version_context or question
             )
             effective_ids = {doc.doc_id for doc in docs}
             denied = [c for c in denied if c.meta.doc_id in effective_ids]

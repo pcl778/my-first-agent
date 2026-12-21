@@ -85,6 +85,7 @@ class AgentState(TypedDict, total=False):
     collected_slots: dict[str, str]
     user_supplements: list[str]
     turn_history: list[dict[str, Any]]
+    prior_chunk_ids: list[str]
 
 
 def _trace(state: AgentState, name: str) -> list[str]:
@@ -272,6 +273,7 @@ def build_v2_graph(
                 "asked_slots": list(state.get("asked_slots", [])),
                 "clarification_turns": state.get("clarification_turns", 0),
                 "turn_history": list(state.get("turn_history", [])),
+                "prior_chunk_ids": list(state.get("prior_chunk_ids", [])),
                 "awaiting_clarification": False, "pending_missing_slots": [],
                 "seen_queries": [_norm_query(effective)],
             }
@@ -279,6 +281,7 @@ def build_v2_graph(
             "root_question": current, "effective_question": current,
             "user_supplements": [], "collected_slots": {}, "asked_slots": [],
             "clarification_turns": 0, "turn_history": [],
+            "prior_chunk_ids": [],
             "awaiting_clarification": False, "pending_missing_slots": [],
             "seen_queries": [_norm_query(current)],
         }
@@ -300,25 +303,55 @@ def build_v2_graph(
     def retrieve(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
         request = request_for(state)
-        question = state.get("effective_question", request.question)
+        version_context = state.get("effective_question", request.question)
+        retrieval_query = (
+            state.get("root_question") or request.question
+            if persistent
+            else version_context
+        )
         hits, decisions, signals, q_vec = store.search_with_signals(
-            question,
+            retrieval_query,
             request.user,
             top_k=settings.retrieval.top_k,
             acl_prefilter=True,
             use_version_filter=settings.retrieval.use_version_filter,
             use_bm25=settings.retrieval.use_bm25,
+            version_context=version_context,
         )
+        evidence: dict[str, float | bool | str | None] = {
+            "auth_max_cosine": signals.auth_max_cosine,
+            "auth_max_coverage": signals.auth_max_coverage,
+        }
+        prior_ids = list(state.get("prior_chunk_ids", []))
+        if persistent and prior_ids and hasattr(store, "revalidate_chunks_by_ids"):
+            budget_left = max(
+                0,
+                max(settings.retrieval.top_k, settings.agent.max_context_chunks)
+                - len(hits),
+            )
+            reused_hits, dropped_prior = store.revalidate_chunks_by_ids(
+                prior_ids,
+                request.user,
+                version_context=version_context,
+                use_version_filter=settings.retrieval.use_version_filter,
+                exclude_chunk_ids={chunk.chunk_id for chunk, _ in hits},
+                max_chunks=budget_left,
+            )
+            reused_hits = [
+                (chunk, score)
+                for chunk, score in reused_hits
+                if user_can_access(request.user, chunk.meta)
+            ]
+            hits = [*hits, *reused_hits]
+            evidence["prior_chunks_reused"] = len(reused_hits)
+            evidence["prior_chunks_dropped"] = len(dropped_prior)
         if persistent:
             run_cache[state["request_id"]] = q_vec
         return {
             "hits": persist_hits(hits),
             "acl_decisions": persist_models(decisions),
             "q_vec": None if persistent else q_vec,
-            "evidence_signals": {
-                "auth_max_cosine": signals.auth_max_cosine,
-                "auth_max_coverage": signals.auth_max_coverage,
-            },
+            "evidence_signals": evidence,
             "retrieval_ms": (perf_counter() - started) * 1000,
             "node_trace": _trace(state, "retrieve"),
         }
@@ -344,7 +377,12 @@ def build_v2_graph(
     def expand_references(state: AgentState) -> dict[str, Any]:
         started = perf_counter()
         request = request_for(state)
-        question = state.get("effective_question", request.question)
+        version_context = state.get("effective_question", request.question)
+        retrieval_query = (
+            state.get("root_question") or request.question
+            if persistent
+            else version_context
+        )
         initial_hits = hits_for(state)
         scan_hits = initial_hits[: settings.agent.citation_hop_scan_top_n]
         candidate_refs = list(dict.fromkeys(
@@ -364,13 +402,14 @@ def build_v2_graph(
         if missing_refs and budget_left > 0:
             added_hits, skipped_doc_ids = store.fetch_chunks_by_doc_ids(
                 missing_refs,
-                question,
+                retrieval_query,
                 request.user,
                 state.get("q_vec") if not persistent else run_cache.get(state["request_id"]),
                 use_version_filter=settings.retrieval.use_version_filter,
                 use_bm25=settings.retrieval.use_bm25,
                 exclude_chunk_ids={chunk.chunk_id for chunk, _ in initial_hits},
                 max_chunks=budget_left,
+                version_context=version_context,
             )
             added_hits = [
                 (chunk, score) for chunk, score in added_hits
@@ -674,6 +713,7 @@ def build_v2_graph(
                             "clarification_turns": state.get("clarification_turns", 0) + 1,
                             "asked_slots": list(dict.fromkeys([*state.get("asked_slots", []), *slots])),
                             "awaiting_clarification": True, "pending_missing_slots": slots,
+                            "prior_chunk_ids": [chunk.chunk_id for chunk, _ in hits],
                             "turn_history": [*state.get("turn_history", []), {
                                 "turn": len(state.get("turn_history", [])) + 1,
                                 "user": state.get("current_question", request.question),
@@ -747,11 +787,18 @@ def build_v2_graph(
         source = signals.get("probe_source") or "gate_rejected"
         internal_reason = "no_evidence"
         if settings.retrieval.use_acl_probe:
+            version_context = state.get("effective_question", request.question)
+            retrieval_query = (
+                state.get("root_question") or request.question
+                if persistent
+                else version_context
+            )
             denied = store.probe_denied(
-                state.get("effective_question", request.question),
+                retrieval_query,
                 run_cache.get(state["request_id"]) if persistent else state.get("q_vec"),
                 request.user,
                 use_version_filter=settings.retrieval.use_version_filter,
+                version_context=version_context,
             )
             denied_cosine = denied["denied_max_cosine"]
             denied_coverage = denied["denied_max_coverage"]
@@ -845,8 +892,14 @@ def build_v2_graph(
                         "audit_ms": state.get("audit_ms", 0.0), "total_ms": elapsed},
         )
         if persistent:
-            return {"response_data": response.model_dump(mode="json"),
-                    "trace_data": trace.model_dump(mode="json"), "node_trace": trace.node_trace}
+            result_state: dict[str, Any] = {
+                "response_data": response.model_dump(mode="json"),
+                "trace_data": trace.model_dump(mode="json"),
+                "node_trace": trace.node_trace,
+            }
+            if not state.get("awaiting_clarification"):
+                result_state["prior_chunk_ids"] = []
+            return result_state
         return {"response": response, "trace": trace, "node_trace": trace.node_trace}
 
     graph = StateGraph(AgentState)
@@ -897,12 +950,12 @@ def run_v2(
         started_at=perf_counter(), missing_slots=[], clarification_turns=0, asked_slots=[],
         terminal_ready=False, awaiting_clarification=False, pending_missing_slots=[],
         root_question=request.question, effective_question=request.question,
-        collected_slots={}, user_supplements=[], turn_history=[],
+        collected_slots={}, user_supplements=[], turn_history=[], prior_chunk_ids=[],
     )
     if persistent:
         for key in ("request", "awaiting_clarification", "pending_missing_slots", "root_question",
                     "effective_question", "collected_slots", "user_supplements", "asked_slots",
-                    "clarification_turns", "turn_history"):
+                    "clarification_turns", "turn_history", "prior_chunk_ids"):
             state.pop(key, None)
     if checkpointer is not None:
         saver = checkpointer

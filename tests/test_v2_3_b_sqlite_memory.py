@@ -161,21 +161,185 @@ def test_closed_thread_resets_topic(tmp_path):
 def test_acl_is_reapplied_on_followup(tmp_path, real_acl_store):
     db = tmp_path / "checkpoints.db"
     privileged = UserIdentity(user_id="dev-17", tenant_id="cxsim", groups=("staff", "fab_eng"))
+    cfg = settings(checkpoint_db_path=str(db))
+    cfg.retrieval.use_bm25 = True
+    cfg.retrieval.top_k = 2
     first_resp, first_trace = run_v2(
         request(privileged, "工程片 Major 签批岗位码怎么填？"),
         real_acl_store,
         FakeLLM([result("", [tool("request_clarification", {"missing_slots": ["fab"], "message": "请补充厂区 [1]"})])]),
-        settings(checkpoint_db_path=str(db)),
+        cfg,
     )
     assert first_resp.status == "need_clarification"
     assert any(h.doc_id == "DOC-FAB-04" for h in first_trace.retrieved_chunks)
     restricted = UserIdentity(user_id="dev-17", tenant_id="cxsim", groups=("staff",))
     llm = FakeLLM([result("拒答")])
-    response, trace = run_v2(request(restricted, "FAB1"), real_acl_store, llm, settings(checkpoint_db_path=str(db)))
+    response, trace = run_v2(request(restricted, "FAB1"), real_acl_store, llm, cfg)
     assert "工程片 Major 签批岗位码怎么填" in llm.calls[0][0][0]["content"]
     assert all(h.doc_id != "DOC-FAB-04" for h in trace.retrieved_chunks)
+    assert trace.evidence_signals["prior_chunks_dropped"] >= 1
+    assert trace.evidence_signals["prior_chunks_reused"] == 0
     assert "DOC-FAB-04" not in response.model_dump_json()
     assert "FAB1-LITH" not in llm.calls[0][0][0]["content"]
+
+
+def test_followup_uses_root_question_and_revalidates_prior_chunks(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    for name in ("DOC-ADM-02.md", "DOC-ADM-03.md", "DOC-RMA-04.md"):
+        copyfile(Path("data/corpus") / name, corpus / name)
+    real_store = VectorStore(FakeEmbedder(), "fake", tmp_path / "db")
+    real_store.index_corpus(corpus)
+
+    class DriftSimStore:
+        def __init__(self, inner: VectorStore):
+            self.inner = inner
+            self.calls = []
+            self.turn = 0
+
+        def search_with_signals(self, question, user, **kwargs):
+            self.calls.append((question, kwargs.get("version_context")))
+            self.turn += 1
+            if self.turn == 1:
+                hits = [
+                    (self.inner.chunks["DOC-ADM-03#1"], 0.9),
+                    (self.inner.chunks["DOC-RMA-04#2"], 0.8),
+                ]
+            elif self.turn == 2:
+                # 模拟续接轮新检仅返回另一切片，DOC-RMA-04#2 被挤出 Top-K
+                hits = [(self.inner.chunks["DOC-ADM-03#3"], 0.9)]
+            else:
+                hits = [(self.inner.chunks["DOC-ADM-03#2"], 0.9)]
+            return hits, [], type("Signals", (), {"auth_max_cosine": 0.9, "auth_max_coverage": 0.5})(), [[1.0, 0.0]]
+
+        def revalidate_chunks_by_ids(self, *args, **kwargs):
+            return self.inner.revalidate_chunks_by_ids(*args, **kwargs)
+
+        def fetch_chunks_by_doc_ids(self, *args, **kwargs):
+            return [], []
+
+        def probe_denied(self, *args, **kwargs):
+            return {"denied_max_cosine": 0.0, "denied_max_coverage": 0.0}
+
+    db = tmp_path / "checkpoints.db"
+    store = DriftSimStore(real_store)
+    cfg = settings(checkpoint_db_path=str(db), max_context_chunks=6)
+    cfg.retrieval.top_k = 2
+    root_q = "我P5，2026年在合肥驻厂，住两晚各380元。"
+    r1, _ = run_v2(
+        request(USER, root_q),
+        store,
+        FakeLLM([result("", [tool("request_clarification", {"missing_slots": ["station_days"], "message": "请补充驻厂天数 [1]"})])]),
+        cfg,
+    )
+    assert r1.status == "need_clarification"
+
+    llm2 = FakeLLM([result("房费760元，津贴360元，合计1120元 [1][2][3]")])
+    r2, t2 = run_v2(request(USER, "确认驻厂3天"), store, llm2, cfg)
+    assert r2.status == "answered"
+    # 主检索严格使用 root_question，不被补充槽位词稀释；version_context 保留完整补充
+    assert store.calls[1][0] == root_q
+    assert "确认驻厂3天" not in store.calls[1][0]
+    assert "确认驻厂3天" in (store.calls[1][1] or "")
+    # Turn 1 被挤出的 DOC-RMA-04#2 经实时复核安全回捞
+    t2_ids = [h.chunk_id for h in t2.retrieved_chunks]
+    assert t2_ids == ["DOC-ADM-03#3", "DOC-ADM-03#1", "DOC-RMA-04#2"]
+    assert t2.evidence_signals["prior_chunks_reused"] == 2
+    assert t2.evidence_signals["prior_chunks_dropped"] == 0
+
+    # 结案后开启新话题，prior_chunk_ids 已清空，不污染新话题
+    _, t3 = run_v2(request(USER, "超额怎么审批？"), store, FakeLLM([result("需审批 [1]")]), cfg)
+    assert [h.chunk_id for h in t3.retrieved_chunks] == ["DOC-ADM-03#2"]
+    assert "prior_chunks_reused" not in t3.evidence_signals
+
+
+def test_followup_supplement_date_updates_version_filter_and_drops_stale_prior(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    for name in ("DOC-ADM-02.md", "DOC-ADM-03.md"):
+        copyfile(Path("data/corpus") / name, corpus / name)
+    store = VectorStore(FakeEmbedder(), "fake", tmp_path / "db")
+    store.index_corpus(corpus)
+
+    db = tmp_path / "checkpoints.db"
+    cfg = settings(checkpoint_db_path=str(db), max_context_chunks=6)
+    cfg.retrieval.top_k = 2
+    cfg.retrieval.use_version_filter = True
+
+    # Turn 1 无年份，默认按 2026-12-18 命中 2026 版 DOC-ADM-03
+    r1, t1 = run_v2(
+        request(USER, "P6在北京出差住宿上限是多少？"),
+        store,
+        FakeLLM([result("", [tool("request_clarification", {"missing_slots": ["date"], "message": "请补充住宿日期 [1]"})])]),
+        cfg,
+    )
+    assert r1.status == "need_clarification"
+    assert t1.retrieved_chunks and all(h.doc_id == "DOC-ADM-03" for h in t1.retrieved_chunks)
+
+    # Turn 2 补充 2025年11月：版本过滤切换到 2025 版 DOC-ADM-02，且过时 prior DOC-ADM-03 全被剔除
+    llm2 = FakeLLM([result("2025年标准为550元 [1]")])
+    r2, t2 = run_v2(request(USER, "2025年11月"), store, llm2, cfg)
+    assert r2.status == "answered"
+    assert t2.retrieved_chunks and all(h.doc_id == "DOC-ADM-02" for h in t2.retrieved_chunks)
+    assert t2.evidence_signals["prior_chunks_dropped"] >= 1
+    assert t2.evidence_signals["prior_chunks_reused"] == 0
+    assert "v2（现行）" not in llm2.calls[0][0][0]["content"]
+    assert "v1（已废止）" in llm2.calls[0][0][0]["content"]
+
+
+def test_prior_chunk_ids_respects_max_context_chunks_cap(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    for name in ("DOC-ADM-02.md", "DOC-ADM-03.md", "DOC-RMA-04.md"):
+        copyfile(Path("data/corpus") / name, corpus / name)
+    real_store = VectorStore(FakeEmbedder(), "fake", tmp_path / "db")
+    real_store.index_corpus(corpus)
+
+    class CapStore:
+        def __init__(self, inner: VectorStore):
+            self.inner = inner
+            self.turn = 0
+
+        def search_with_signals(self, question, user, **kwargs):
+            self.turn += 1
+            if self.turn == 1:
+                hits = [
+                    (self.inner.chunks["DOC-ADM-03#1"], 0.9),
+                    (self.inner.chunks["DOC-RMA-04#1"], 0.8),
+                    (self.inner.chunks["DOC-RMA-04#2"], 0.7),
+                ]
+            else:
+                hits = [
+                    (self.inner.chunks["DOC-ADM-03#2"], 0.9),
+                    (self.inner.chunks["DOC-ADM-03#3"], 0.8),
+                ]
+            return hits, [], type("Signals", (), {"auth_max_cosine": 0.9, "auth_max_coverage": 0.5})(), [[1.0, 0.0]]
+
+        def revalidate_chunks_by_ids(self, *args, **kwargs):
+            return self.inner.revalidate_chunks_by_ids(*args, **kwargs)
+
+        def fetch_chunks_by_doc_ids(self, *args, **kwargs):
+            return [], []
+
+        def probe_denied(self, *args, **kwargs):
+            return {"denied_max_cosine": 0.0, "denied_max_coverage": 0.0}
+
+    db = tmp_path / "checkpoints.db"
+    store = CapStore(real_store)
+    cfg = settings(checkpoint_db_path=str(db), max_context_chunks=3)
+    cfg.retrieval.top_k = 2
+    run_v2(
+        request(USER, "差旅问题"),
+        store,
+        FakeLLM([result("", [tool("request_clarification", {"missing_slots": ["station_days"], "message": "补充天数 [1]"})])]),
+        cfg,
+    )
+    _, t2 = run_v2(request(USER, "3天"), store, FakeLLM([result("答复 [1]")]), cfg)
+    ids = [h.chunk_id for h in t2.retrieved_chunks]
+    assert len(ids) == 3
+    assert len(set(ids)) == 3
+    assert ids == ["DOC-ADM-03#2", "DOC-ADM-03#3", "DOC-ADM-03#1"]
+    assert t2.evidence_signals["prior_chunks_reused"] == 1
 
 
 def test_cli_and_runner_reject_checkpoint_for_v0(monkeypatch, tmp_path):
