@@ -22,7 +22,7 @@ class ExpectedNumeric(BaseModel, extra="forbid", allow_inf_nan=False):
 
 class EvalCase(BaseModel, extra="forbid"):
     case_id: str
-    split: Literal["dev", "heldout"]
+    split: Literal["dev", "heldout", "blind_v3"]
     category: Category
     user: UserIdentity
     question: str

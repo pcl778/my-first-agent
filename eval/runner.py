@@ -331,7 +331,7 @@ def main(
     parser = argparse.ArgumentParser(
         description="V0 评测。真实管线使用 Embedding 与 LLM 服务。"
     )
-    parser.add_argument("--split", choices=["dev", "heldout"], default="dev")
+    parser.add_argument("--split", choices=["dev", "heldout", "blind_v3"], default="dev")
     parser.add_argument("--pipeline", choices=["v0", "v2", "v3"], default="v0")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--no-acl", action="store_true", help="仅限本地模拟对照实验")

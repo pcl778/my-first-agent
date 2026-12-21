@@ -168,7 +168,7 @@ def test_real_v3_http_multiturn_sse_redaction_and_mounted_tools_audit(tmp_path):
     class ControlledEmbedder:
         def embed_texts(self, texts):
             return [
-                [0.0, 1.0] if any(k in t for k in ("DOC-SEC-01", "17nm", "Recipe")) else [1.0, 0.0]
+                [0.15, 0.988] if any(k in t for k in ("DOC-SEC-01", "17nm", "Recipe", "机密")) else [0.988, 0.15]
                 for t in texts
             ]
 
