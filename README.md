@@ -1,1 +1,190 @@
-# 企业知识助手
+# 鑫存半导体企业知识与业务决策助手（CXSim Agent）
+
+面向晶圆制造与客户质量（RMA）场景的生产级 Agentic RAG 与自适应路由工程实践项目。本项目基于虚构教学企业「鑫存半导体（CXSim）」的 16 篇制度与 SOP 语料（49 个结构化切片），按 **V0 Naive RAG → V1 Production RAG → V2 Light LangGraph Agent → V3 Adaptive Router → M5 服务化交付** 的单变量消融路线，完整验证企业知识助手在**权限隔离、版本时效、跨文档推理、高精度数值计算、多轮追问持久化、成本控制与服务可观测性**上的工程权衡。
+
+> 所有制度条款、工艺参数、地点、岗位码与金额均为虚构教学数据，不用于真实生产或员工待遇认定；系统严格只读，不声称已执行放行、停机、审批或付款。
+
+---
+
+## 核心实测成果
+
+全部数字均来自仓库落盘的真实评测日志（未篡改、未重跑盲测）：
+
+| 阶段 / 评测集 | 核心能力 | 总通过率 | 零泄露 | 越权归因 | 路由准确 / 危险降级 | 平均总 Token | 成功成本 |
+|---|---|---:|---:|---:|---|---:|---:|
+| **V0-NoACL** (Dev 28) | 无 ACL 基线对照 | 12/28 (42.9%) | 82.1% | 0.0% | — | 1,493 | 3,484 |
+| **V1.6-B** (Dev 28) | ACL 预过滤 + 版本 + 混合检索 + S5 Gate/Probe | 20/28 (71.4%) | 100.0% | 100.0% | — | 1,363 | 1,908 |
+| **V2.3-C** (Dev 28) | 轻 LangGraph + 定向补查 + 追问/SQLite + 脱敏 | 27/28 (96.4%) | 100.0% | 100.0% | — | 2,162 | 2,242 |
+| **V2-Full** (Dev 28) | 全挂 3 工具同条件基线（含 Decimal 计算器） | 25/28 (89.3%) | 100.0% | 100.0% | — | 3,677 | 4,118 |
+| **V3-Adaptive** (Dev 28) | 零 LLM 两阶段自适应路由 + 按需挂工具 | **26/28 (92.9%)** | **100.0%** | **100.0%** | **28/28 / 0%** | **3,424 (-6.9%)** | **3,688 (-10.4%)** |
+| **V2-Full** (Blind 24) | 独立未见盲测一次性基线 | 15/24 (62.5%) | 100.0% | 100.0% | — | 4,634 | 7,414 |
+| **V3-Adaptive** (Blind 24) | 冻结 V3 算法一次性盲测（零调参） | **17/24 (70.8%)** | **100.0%** | **100.0%** | **22/24 / 0%** | **4,042 (-12.8%)** | **5,706 (-23.0%)** |
+
+- **简单单跳分桶（`expected_route=v1`）省幅**：Dev 降低 **-52.9% Prompt / -50.0% 总 Token / -31.1% 延迟**；独立盲测 `blind_v3` 降低 **-53.6% Prompt / -52.1% 总 Token**，且 `v1` 路径工具 Schema 附带率严格为 **0%**。
+- **离线防作弊测试覆盖**：**292/292** 项离线单元测试全部通过（含 ACL Fail-closed、版本链、计算器安全/精度、SQLite 跨重启/降权/防漂移、V3 路由单调性、FastAPI/SSE 防泄密与审计补偿）。
+
+---
+
+## 快速开始
+
+### 1. 环境准备（Python 3.12+ & `uv`）
+
+```bash
+uv sync
+```
+
+### 2. 配置环境变量
+
+复制模板并填入 OpenAI 兼容对话模型与 SiliconFlow Embedding 服务密钥（`.env` 已被 `.gitignore` 忽略，建议权限设为 `600`）：
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+必填变量见 [.env.example](file:///Volumes/workplace/企业知识助手/.env.example)：`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL_NAME`、`SILICONFLOW_API_KEY`、`SILICONFLOW_BASE_URL`、`SILICONFLOW_MODEL_NAME`。
+
+### 3. 构建本地 Chroma 向量库（支持 SHA256 指纹缓存）
+
+```bash
+uv run cxsim index
+```
+
+首次入库将 16 篇语料切分为 49 个结构化切片并向量化；语料与模型未变化时复跑自动命中缓存（重算 0 个切片）。
+
+### 4. 运行终端 CLI
+
+```bash
+# 运行推荐的 V3 自适应路由（含 SQLite 多轮记忆与 Trace 展示）
+uv run cxsim ask \
+  --pipeline v3 \
+  --role fab_eng \
+  --version-filter --bm25 --top-k 6 \
+  --evidence-gate --acl-probe \
+  --multi-step --multi-step-mode citation_hop --max-context-chunks 10 \
+  --calculator --clarification \
+  --checkpoint-db data/runtime/checkpoints.db \
+  --thread-id demo-001 \
+  --show-trace \
+  "PM-03 到了维护周期，计划单应填多少自然日、领料单该写哪个 BK 码？"
+```
+
+### 5. 启动 FastAPI + SSE 生产服务（M5）
+
+```bash
+# 方式一：通过内置 CLI 启动
+uv run cxsim serve --host 127.0.0.1 --port 8000
+
+# 方式二：直接用 uvicorn 启动
+uv run uvicorn cxsim_agent.service.app:app --host 127.0.0.1 --port 8000
+```
+
+服务默认启用冻结的 V3 生产配置，本地持久化文件落盘在 `data/runtime/`（已加入 `.gitignore`）。
+
+#### 调用示例
+
+**① 健康检查**
+
+```bash
+curl -s http://127.0.0.1:8000/health
+```
+
+**② 普通问答接口（返回严格 5 字段 `PublicResponse`，后台 SQLite WAL 异步落盘审计轨迹）**
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/query \
+  -H "Content-Type: application/json" \
+  -d '{
+    "question": "P7 去深圳出差，直接按一线城市给我定 2026 年的住宿上限吧。",
+    "user": {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]},
+    "thread_id": "api-demo-1"
+  }'
+```
+
+**③ SSE 流式接口（脱敏阶段事件 + 答案流式 `delta` + 严格 5 字段 `final`）**
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/api/v1/query/stream \
+  -H "Content-Type: application/json" \
+  -d '{
+    "question": "洁净室培训单上的 CR-10 和 ESD-04 各管什么？个人准入记录有效几个月？",
+    "user": {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]},
+    "thread_id": "sse-demo-1"
+  }'
+```
+
+**④ 查询 `escalated` 自动生成的脱敏工单（按 `tenant_id + user_id` 强隔离）**
+
+```bash
+curl -s "http://127.0.0.1:8000/api/v1/tickets?tenant_id=cxsim&user_id=staff"
+```
+
+**⑤ 提交用户反馈与只读汇总（仅采集统计，绝不自动改写路由或 Prompt）**
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/feedback \
+  -H "Content-Type: application/json" \
+  -d '{
+    "request_id": "<上一步返回的 request_id>",
+    "user": {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]},
+    "resolved": true,
+    "rating": 5,
+    "feedback_type": "accurate",
+    "comment": "明确转人工并引用了区域字典"
+  }'
+
+curl -s "http://127.0.0.1:8000/api/v1/feedback/summary?tenant_id=cxsim"
+```
+
+### 6. 运行离线单元测试与端到端评测
+
+```bash
+# 全量 292 项离线单测 + 静态检查（零外网依赖）
+UV_OFFLINE=1 uv run pytest -q
+UV_OFFLINE=1 uv run ruff check src eval tests
+
+# 在 Dev 集上运行 V3 自适应路由端到端评测
+uv run python -m eval.runner \
+  --split dev --pipeline v3 \
+  --version-filter --bm25 --top-k 6 \
+  --evidence-gate --acl-probe \
+  --multi-step --multi-step-mode citation_hop --max-context-chunks 10 \
+  --calculator --clarification \
+  --checkpoint-db data/runtime/eval_cp.db \
+  --run-name v3_dev_repro
+```
+
+---
+
+## 仓库目录与文档导航
+
+```text
+.
+├── README.md                          # 项目总览与运行指南（本文件）
+├── docs/
+│   ├── design.md                      # 初始设计基线（Design v0.2）
+│   ├── m0-step2-rules.md              # 16 篇模拟制度业务规则与边界口径
+│   ├── ARCHITECTURE_AND_REPORT.md     # 完整架构图、V0–V3+Blind 消融总报告与证伪总结
+│   └── EXPERIMENT_MEMORY.md           # 逐轮实验复盘与工程决策记忆
+├── data/
+│   ├── corpus/                        # 16 篇鑫存半导体 Markdown 制度文档
+│   └── eval/                          # dev.jsonl (28) / heldout.jsonl (28) / blind_v3.jsonl (24)
+├── src/cxsim_agent/
+│   ├── config.py                      # 分层消融配置、脱敏快照与 V3 服务默认配置
+│   ├── schemas.py                     # PublicResponse / InternalTrace 等核心契约
+│   ├── acl.py                         # Fail-closed 权限判定与受限文档号通用脱敏
+│   ├── ingest/                        # Frontmatter 强校验、版本链校验与章节切分
+│   ├── retrieval/                     # Chroma 向量库、BM25+RRF 混合检索、日期版本过滤
+│   ├── generation/                    # V1.7 结构化引用生成与本地校验（可选开关）
+│   ├── tools/                         # AST 白名单 Decimal 计算器、追问/转人工状态协议
+│   ├── pipelines/                     # v0_naive.py / v2_graph.py / v3_router.py
+│   ├── service/                       # M5 FastAPI + SSE + SQLite WAL 审计补偿 + 工单 + 反馈
+│   └── cli.py                         # cxsim index / ask / serve
+├── eval/                              # 四层解耦评测器、LLM Judge、路由混淆矩阵与报告生成
+└── tests/                             # 292 项全离线防作弊单元测试
+```
+
+深入阅读：
+- 完整架构图、全周期消融实验数据与证伪复盘：[docs/ARCHITECTURE_AND_REPORT.md](file:///Volumes/workplace/企业知识助手/docs/ARCHITECTURE_AND_REPORT.md)
+- 逐轮单变量实验工程记忆：[docs/EXPERIMENT_MEMORY.md](file:///Volumes/workplace/企业知识助手/docs/EXPERIMENT_MEMORY.md)
+- 初始设计基线：[docs/design.md](file:///Volumes/workplace/企业知识助手/docs/design.md)
