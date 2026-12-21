@@ -145,5 +145,30 @@ flowchart TD
    - `bv3-16` 在缺少城市表时，单轮 `reasoning_tokens` 飙升至 `7,565`，总 Token 触及 `12,883 > 12,000` 触发 `budget_exceeded` 熔断（证明硬熔断有效，但也提示在推理型模型下需要支持显式 `reasoning_effort` 控制或补齐检索证据从源头减少无效思考）。
 3. **长上下文 Markdown 二维表偶发串列读错**：
    - Dev 集的 `dev-18` 在 V2-Full 与 V3-Adaptive 中同时把 `P5–P6 新一线 (400元)` 错读为相邻列的 `一线 (500元)`，后续可通过表格行级自然语言展开（将二维表转为“职级+城市→金额”显式行陈述）根治。
-4. **评测正则对中文量词的细粒度局限**：
-   - `blind_v3` 的 `bv3-01/02` 回答已获 Judge 全部满分通过，但因模型输出 `"90 个自然日"` / `"60 个自然日"` 中间含中文量词 `"个"`，触发 `eval/metrics.py` 的 `numeric_ok` 误判（若剔除该匹配误差，V3 盲测真实业务答对率为 `19/24 = 79.2%`，`v1` 桶实际为 `5/5`）。
+4. **评测正则对中文量词的细粒度局限（已在 M6 修复，未回改历史盲测报告）**：
+   - `blind_v3` 的 `bv3-01/02` 回答已获 Judge 全部满分通过，但因模型输出 `"90 个自然日"` / `"60 个自然日"` 而旧版 `numeric_ok` 未对目标单位执行 `.replace("自然日", "天")`，触发了误判（若剔除该匹配误差，V3 盲测真实业务答对率为 `19/24 = 79.2%`，`v1` 桶实际为 `5/5`）。M6 已修复 `eval/metrics.py` 的单位归一化，严守盲测纪律保留原封存报告未重跑。
+
+---
+
+## 五、M6 生产工程加固、自动化回归门禁与真实版本回滚演练
+
+在保持 V3 路由决策逻辑冻结的前提下，M6 补齐了生产化落地最关键的安全鉴权、完整输出脱敏、四类拒答、故障/幂等验证、人工结单回流、CI 回归门禁与版本回滚演练（离线单测扩充至 **334/334** 全部通过）：
+
+1. **服务端可信身份鉴权与全字段脱敏**：
+   - 新增 [auth.py](file:///Volumes/workplace/企业知识助手/src/cxsim_agent/service/auth.py)，通过 `X-API-Key`（常量时间 `hmac.compare_digest` 比对，生产由 `SERVICE__API_KEYS_JSON` 注入）反查服务端权威 `UserIdentity` 与管理员角色；协议层 `ServiceQueryRequest` 禁用客户端 `user` 字段（提交伪造身份直接返回 HTTP 422），缺失/非法密钥返回 401，普通员工访问管理员路由返回 403。
+   - `finalize()` 同步对 `answer_text` 与 `citations[*].quote` 执行 `redact_unauthorized_doc_ids()`，彻底封堵 `DOC-RMA-03#3` 引用正文中的 `DOC-RMA-02` 元数据暴露；`eval/metrics.py` 兼容校验原文与脱敏后原文。
+2. **四类拒答细化归因与故障/幂等加固**：
+   - `post_reject_audit()` 保持 `acl_denied` 最高优先级，并将非越权拒答细分为 `out_of_scope`（实时传感器/在制品/写操作请求）、`low_confidence`（泛指缺背景模糊问）与 `no_evidence`（知识缺口），不改变既有状态与路由。
+   - 专项验证主模型超时返回 504、建单数据库异常返回 503 且 SSE 绝不误报 `escalated`/`final`、8 并发及重复 `idempotency_key` 严格只建 1 张工单、服务重启后恢复历史会话/工单/审计/反馈。
+3. **人工工单结单与候选回归草稿回流**：
+   - 管理员调用 `POST /api/v1/tickets/{ticket_id}/resolve` 原子更新工单为 `resolved` 并记录处置结论，同时导出脱敏候选草稿（`review_status="pending_human_review"`，自动脱敏文档号、邮箱与手机号）至 `candidate_cases.jsonl`，严格坚持人工审核入库、绝不自动篡改语料或路由。
+4. **自动化回归门禁与 GitHub Actions CI**：
+   - 新增 [release_gate.py](file:///Volumes/workplace/企业知识助手/scripts/release_gate.py) 与 [ci.yml](file:///Volumes/workplace/企业知识助手/.github/workflows/ci.yml)：日常 PR 执行 0-API 费用离线门禁（Ruff + 334 项单测）；发布前执行 `--mode release` 基线对比，硬检 `leak_free=100%`、`unsafe_downgrade=0%`、`acl_attribution=100%`、零重复追问、通过率与预算门槛。在真实 Dev 报告（`V3-Adaptive` vs `V2-Full`）上实测 `PASS`（退出码 0）。
+5. **本地真实故障注入与版本回滚演练实录**：
+   - **Step 1（稳定版落数据）**：M6 服务写入完整多轮会话（36 条 SQLite checkpoints）、越权审计、转人工工单 `TICKET-20261221-001`、管理员结单及用户反馈。
+   - **Step 2（坏发布阻断）**：向候选报告注入 `dev-01 leak_free=False` 与 `dev-07 unsafe_downgrade=True`，执行 `release_gate.py --mode release` 实测返回退出码 **`1` (`BLOCKED`)** 并精准列出退化题号与失败项。
+   - **Step 3（代码回滚 + 数据兼容恢复）**：通过 `git worktree` 切出真实旧版 M5 提交 `ee267b5`：
+     - **真实复现 Schema 回滚陷阱**：旧版 M5 直接读取 M6 扩展后的 15 列 `audit.db` 时，因旧版 `TicketRecord` 启用 `extra="forbid"` 与固定 10 列 `INSERT`，真实触发 `ValidationError: 5 validation errors for TicketRecord`。
+     - **通过降级快照无损恢复**：调用 M6 提供的 `ServiceStorage.export_m5_snapshot()` 导出旧版兼容库后，旧版 M5 代码树完整读回历史工单 `TICKET-20261221-001`、4 条审计、1 条反馈及 36 条多轮检查点，并正常新建回滚后工单 `TICKET-20261221-002`。
+6. **关于容器化（Docker）的客观说明**：
+   - 本机 Mac mini 未安装 Docker 运行时，`seu-4090-new` 经实测处于容器内部且未挂载宿主机 `docker.sock`（根分区使用率 98%）。遵循“绝不交付未经实机验证的空壳配置”原则，本期未提交未验证的 Dockerfile，待具备宿主机 Docker 环境时再做端到端容器实跑。

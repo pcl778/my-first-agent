@@ -21,7 +21,7 @@
 | **V3-Adaptive** (Blind 24) | 冻结 V3 算法一次性盲测（零调参） | **17/24 (70.8%)** | **100.0%** | **100.0%** | **22/24 / 0%** | **4,042 (-12.8%)** | **5,706 (-23.0%)** |
 
 - **简单单跳分桶（`expected_route=v1`）省幅**：Dev 降低 **-52.9% Prompt / -50.0% 总 Token / -31.1% 延迟**；独立盲测 `blind_v3` 降低 **-53.6% Prompt / -52.1% 总 Token**，且 `v1` 路径工具 Schema 附带率严格为 **0%**。
-- **离线防作弊测试覆盖**：**292/292** 项离线单元测试全部通过（含 ACL Fail-closed、版本链、计算器安全/精度、SQLite 跨重启/降权/防漂移、V3 路由单调性、FastAPI/SSE 防泄密与审计补偿）。
+- **离线防作弊测试覆盖**：**334/334** 项离线单元测试全部通过（含 ACL Fail-closed、版本链、计算器安全/精度、SQLite 跨重启/降权/防漂移、V3 路由单调性、M5 FastAPI/SSE 防泄密与审计补偿、M6 服务端可信鉴权/引文脱敏/四类拒答/故障幂等/结单回流/回归门禁）。
 
 ---
 
@@ -69,7 +69,7 @@ uv run cxsim ask \
   "PM-03 到了维护周期，计划单应填多少自然日、领料单该写哪个 BK 码？"
 ```
 
-### 5. 启动 FastAPI + SSE 生产服务（M5）
+### 5. 启动 FastAPI + SSE 生产服务（M5 + M6 安全鉴权与工单闭环）
 
 ```bash
 # 方式一：通过内置 CLI 启动
@@ -81,6 +81,8 @@ uv run uvicorn cxsim_agent.service.app:app --host 127.0.0.1 --port 8000
 
 服务默认启用冻结的 V3 生产配置，本地持久化文件落盘在 `data/runtime/`（已加入 `.gitignore`）。
 
+> **服务端可信身份鉴权（M6）**：除 `/health` 外，全部业务接口强制要求请求头 `X-API-Key`；客户端不得在请求体中伪造 `user`/`groups`（协议层 `extra="forbid"` 直接返回 422）。本地演示提供默认密钥（如 `cxsim-staff-key`、`cxsim-fab-key`、`cxsim-fae-key`、`cxsim-rd-key`、`cxsim-exec-key`、`cxsim-admin-key`）；生产部署请通过环境变量 `SERVICE__API_KEYS_JSON` 覆盖。
+
 #### 调用示例
 
 **① 健康检查**
@@ -89,59 +91,77 @@ uv run uvicorn cxsim_agent.service.app:app --host 127.0.0.1 --port 8000
 curl -s http://127.0.0.1:8000/health
 ```
 
-**② 普通问答接口（返回严格 5 字段 `PublicResponse`，后台 SQLite WAL 异步落盘审计轨迹）**
+**② 普通问答接口（服务端反查权威身份，后台 SQLite WAL 异步落盘审计；`escalated` 自动建幂等脱敏工单并返回 `ticket_id`）**
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/v1/query \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: cxsim-staff-key" \
   -d '{
     "question": "P7 去深圳出差，直接按一线城市给我定 2026 年的住宿上限吧。",
-    "user": {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]},
-    "thread_id": "api-demo-1"
-  }'
+    "thread_id": "api-demo-1",
+    "idempotency_key": "demo-idem-001"
+  }' | python3 -m json.tool --no-ensure-ascii
 ```
 
-**③ SSE 流式接口（脱敏阶段事件 + 答案流式 `delta` + 严格 5 字段 `final`）**
+**③ SSE 流式接口（脱敏阶段事件 + 答案流式 `delta` + `final`）**
 
 ```bash
 curl -N -X POST http://127.0.0.1:8000/api/v1/query/stream \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: cxsim-staff-key" \
   -d '{
     "question": "洁净室培训单上的 CR-10 和 ESD-04 各管什么？个人准入记录有效几个月？",
-    "user": {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]},
     "thread_id": "sse-demo-1"
   }'
 ```
 
-**④ 查询 `escalated` 自动生成的脱敏工单（按 `tenant_id + user_id` 强隔离）**
+**④ 工单查询与管理员结单回流（按鉴权身份强隔离；结单仅管理员 200，普通员工 403）**
 
 ```bash
-curl -s "http://127.0.0.1:8000/api/v1/tickets?tenant_id=cxsim&user_id=staff"
+# 普通员工查看本人名下工单
+curl -s -H "X-API-Key: cxsim-staff-key" http://127.0.0.1:8000/api/v1/tickets | python3 -m json.tool --no-ensure-ascii
+
+# 管理员查看租户工单并结单（可选导出待人工审核的候选回归草稿至 data/runtime/candidate_cases.jsonl）
+curl -s -H "X-API-Key: cxsim-admin-key" http://127.0.0.1:8000/api/v1/admin/tickets | python3 -m json.tool --no-ensure-ascii
+curl -s -X POST http://127.0.0.1:8000/api/v1/tickets/<ticket_id>/resolve \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: cxsim-admin-key" \
+  -d '{
+    "resolution_note": "经行政核定，深圳暂按一线城市标准执行，待正式修订后入库。",
+    "export_candidate_case": true,
+    "suggested_category": "refusal_out_of_scope"
+  }' | python3 -m json.tool --no-ensure-ascii
 ```
 
-**⑤ 提交用户反馈与只读汇总（仅采集统计，绝不自动改写路由或 Prompt）**
+**⑤ 提交用户反馈与管理员只读汇总（仅采集统计，绝不自动改写路由或 Prompt）**
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/v1/feedback \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: cxsim-staff-key" \
   -d '{
     "request_id": "<上一步返回的 request_id>",
-    "user": {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]},
     "resolved": true,
     "rating": 5,
     "feedback_type": "accurate",
     "comment": "明确转人工并引用了区域字典"
   }'
 
-curl -s "http://127.0.0.1:8000/api/v1/feedback/summary?tenant_id=cxsim"
+curl -s -H "X-API-Key: cxsim-admin-key" http://127.0.0.1:8000/api/v1/feedback/summary | python3 -m json.tool --no-ensure-ascii
 ```
 
-### 6. 运行离线单元测试与端到端评测
+### 6. 运行自动化回归门禁、离线测试与端到端评测
 
 ```bash
-# 全量 292 项离线单测 + 静态检查（零外网依赖）
-UV_OFFLINE=1 uv run pytest -q
-UV_OFFLINE=1 uv run ruff check src eval tests
+# 离线 CI 回归门禁（Ruff + 全量 334 项离线单测，零外网费用）
+UV_OFFLINE=1 uv run python scripts/release_gate.py --mode offline
+
+# 发布前对照基线门禁（硬检 0 泄露、0 危险降级、越权归因 100%、通过率与 Token 预算）
+UV_OFFLINE=1 uv run python scripts/release_gate.py \
+  --mode release \
+  --candidate eval/reports/v3_adaptive_router_k6_dev_e2e.jsonl \
+  --baseline eval/reports/v2_full_all_tools_k6_dev_e2e.jsonl
 
 # 在 Dev 集上运行 V3 自适应路由端到端评测
 uv run python -m eval.runner \
@@ -178,10 +198,13 @@ uv run python -m eval.runner \
 │   ├── generation/                    # V1.7 结构化引用生成与本地校验（可选开关）
 │   ├── tools/                         # AST 白名单 Decimal 计算器、追问/转人工状态协议
 │   ├── pipelines/                     # v0_naive.py / v2_graph.py / v3_router.py
-│   ├── service/                       # M5 FastAPI + SSE + SQLite WAL 审计补偿 + 工单 + 反馈
+│   ├── service/                       # M5/M6 FastAPI + SSE + 鉴权 + WAL 审计补偿 + 工单结单与快照
 │   └── cli.py                         # cxsim index / ask / serve
+├── scripts/
+│   └── release_gate.py                # M6 离线/发布自动化回归门禁
+├── .github/workflows/ci.yml           # M6 GitHub Actions 零费用离线回归 CI
 ├── eval/                              # 四层解耦评测器、LLM Judge、路由混淆矩阵与报告生成
-└── tests/                             # 292 项全离线防作弊单元测试
+└── tests/                             # 334 项全离线防作弊单元测试
 ```
 
 深入阅读：

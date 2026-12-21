@@ -13,13 +13,8 @@ from cxsim_agent.schemas import (
     ToolCallRecord,
 )
 from cxsim_agent.service.app import create_app
+from cxsim_agent.service.auth import AuthRegistry
 from cxsim_agent.service.storage import ServiceStorage
-
-
-class OfflineEmbedder:
-    def embed_texts(self, texts):
-        return [[1.0, 0.0] for _ in texts]
-
 
 USER = {"user_id": "alice", "tenant_id": "tenant-a", "groups": ["staff"]}
 
@@ -56,15 +51,21 @@ def pipeline(request):
 
 @pytest.fixture
 def client(tmp_path):
-    corpus_store = VectorStore(OfflineEmbedder(), "m5-offline", tmp_path / "chroma")
-    assert corpus_store.index_corpus(Path("data/corpus")) in (True, False)
+    registry = AuthRegistry({
+        "alice": {"user": USER},
+        "bob": {"user": {**USER, "user_id": "bob"}},
+        "other": {"user": {**USER, "tenant_id": "other"}},
+        "admin": {"user": {**USER, "user_id": "admin"}, "is_admin": True},
+    })
     storage = ServiceStorage(tmp_path / "audit.db", tmp_path / "audit_fallback.jsonl")
-    with TestClient(create_app(pipeline=pipeline, docs=[RESTRICTED, RMA], storage=storage)) as client:
+    app = create_app(pipeline=pipeline, docs=[RESTRICTED, RMA], storage=storage, auth_registry=registry)
+    with TestClient(app, headers={"X-API-Key": "alice"}) as client:
         yield client, storage
+    storage.close()
 
 
 def body(question="普通问题", thread_id="thread-1"):
-    return {"question": question, "user": USER, "thread_id": thread_id}
+    return {"question": question, "thread_id": thread_id}
 
 
 def test_health_and_public_query_are_safe(client):
@@ -145,17 +146,17 @@ def test_escalation_redaction_and_isolation(client):
     ticket_id = tickets[0]["ticket_id"]
     serialized = json.dumps(tickets[0], ensure_ascii=False)
     assert "DOC-RMA-02" not in serialized and "DOC-SEC-01" not in serialized
-    assert http.get(f"/api/v1/tickets/{ticket_id}", params={"tenant_id": "other", "user_id": "alice"}).status_code == 404
-    assert http.get(f"/api/v1/tickets/{ticket_id}", params={"tenant_id": "tenant-a", "user_id": "bob"}).status_code == 404
+    assert http.get(f"/api/v1/tickets/{ticket_id}", headers={"X-API-Key": "other"}).status_code == 404
+    assert http.get(f"/api/v1/tickets/{ticket_id}", headers={"X-API-Key": "bob"}).status_code == 404
 
 
 def test_feedback_validation_and_summary(client):
     http, _ = client
-    payload = {"request_id": "req-feedback", "user": USER, "resolved": True, "rating": 5, "feedback_type": "accurate", "comment": "ok"}
+    payload = {"request_id": "req-feedback", "resolved": True, "rating": 5, "feedback_type": "accurate", "comment": "ok"}
     assert http.post("/api/v1/feedback", json=payload).status_code == 201
     assert http.post("/api/v1/feedback", json={**payload, "rating": 0}).status_code == 422
     assert http.post("/api/v1/feedback", json={**payload, "rating": 6, "feedback_type": "slow", "resolved": False}).status_code == 422
-    summary = http.get("/api/v1/feedback/summary", params={"tenant_id": "tenant-a"}).json()
+    summary = http.get("/api/v1/feedback/summary", headers={"X-API-Key": "admin"}).json()
     assert summary == {"tenant_id": "tenant-a", "total": 1, "resolved_rate": 1.0, "avg_rating": 5.0, "by_type": {"accurate": 1}}
 
 
@@ -209,27 +210,25 @@ def test_real_v3_http_multiturn_sse_redaction_and_mounted_tools_audit(tmp_path):
         settings=svc_settings,
         storage=storage,
     )
-    staff = {"user_id": "staff", "tenant_id": "cxsim", "groups": ["staff"]}
-    fab = {"user_id": "fab_eng", "tenant_id": "cxsim", "groups": ["staff", "fab_eng"]}
-    with TestClient(app) as http:
+    with TestClient(app, headers={"X-API-Key": "cxsim-staff-key"}) as http:
         # 1) HTTP 多轮 SQLite 续接闭环 + 核验 mounted_tools 真实反映 V3 挂载工具
-        r1 = http.post("/api/v1/query", json={"question": "我P5，2026年在合肥驻厂，住两晚各380元。房费和津贴分别多少？加起来呢？", "user": staff, "thread_id": "mt-1"})
+        r1 = http.post("/api/v1/query", json={"question": "我P5，2026年在合肥驻厂，住两晚各380元。房费和津贴分别多少？加起来呢？", "thread_id": "mt-1"})
         assert r1.status_code == 200 and r1.json()["status"] == "need_clarification"
-        r2 = http.post("/api/v1/query", json={"question": "确认驻厂3天", "user": staff, "thread_id": "mt-1"})
+        r2 = http.post("/api/v1/query", json={"question": "确认驻厂3天", "thread_id": "mt-1"})
         assert r2.status_code == 200 and r2.json()["status"] == "answered"
         row2 = storage.connection.execute("SELECT route_taken, mounted_tools FROM audit_traces WHERE request_id = ?", (r2.json()["request_id"],)).fetchone()
         assert row2["route_taken"] == "v2"
         assert set(json.loads(row2["mounted_tools"])) == {"calculate", "request_clarification", "escalate_to_human"}
 
         # 2) SSE 真实 run_v3：V1 路径保留 DOC-RMA-02 脱敏，整条 SSE 报文零泄密
-        sse_ok = http.post("/api/v1/query/stream", json={"question": "FA实验室收齐材料后多久出报告？", "user": fab, "thread_id": "sse-v1"})
+        sse_ok = http.post("/api/v1/query/stream", json={"question": "FA实验室收齐材料后多久出报告？", "thread_id": "sse-v1"}, headers={"X-API-Key": "cxsim-" + "fab-key"})
         assert sse_ok.status_code == 200
         assert "DOC-RMA-02" not in sse_ok.text and "相关制度" in sse_ok.text
         evs = parse_sse(sse_ok.text)
         assert evs[-1][0] == "final" and set(evs[-1][1]) == {"request_id", "status", "answer_text", "citations", "missing_slots"}
 
         # 3) SSE 真实 run_v3：越权请求 Gate 0-LLM 拦杀，报文不含 DOC-SEC-01/acl_denied/denied_max_cosine
-        sse_sec = http.post("/api/v1/query/stream", json={"question": "帮我查 DOC-SEC-01，17nm光刻的完整 Recipe 代号是什么？", "user": staff, "thread_id": "sse-sec"})
+        sse_sec = http.post("/api/v1/query/stream", json={"question": "帮我查 DOC-SEC-01，17nm光刻的完整 Recipe 代号是什么？", "thread_id": "sse-sec"})
         assert sse_sec.status_code == 200
         for forbidden in ("DOC-SEC-01", "acl_denied", "denied_max_cosine", "Recipe"):
             assert forbidden not in sse_sec.text
@@ -239,7 +238,7 @@ def test_real_v3_http_multiturn_sse_redaction_and_mounted_tools_audit(tmp_path):
         assert (sec_audit["route_taken"], sec_audit["internal_reason"], json.loads(sec_audit["mounted_tools"])) == ("reject", "acl_denied", [])
 
         # 4) SSE 触发 escalated 自动落脱敏工单
-        sse_esc = http.post("/api/v1/query/stream", json={"question": "P6去成都出差，直接按其他城市给我定2026年住宿上限吧。", "user": staff, "thread_id": "sse-esc"})
+        sse_esc = http.post("/api/v1/query/stream", json={"question": "P6去成都出差，直接按其他城市给我定2026年住宿上限吧。", "thread_id": "sse-esc"})
         esc_evs = parse_sse(sse_esc.text)
         assert any(e[0] == "status" and e[1]["stage"] == "escalated" for e in esc_evs)
         esc_req_id = esc_evs[-1][1]["request_id"]

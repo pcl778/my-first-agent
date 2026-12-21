@@ -4,7 +4,7 @@ from math import ceil
 from statistics import fmean
 from unicodedata import normalize
 
-from cxsim_agent.acl import user_can_access
+from cxsim_agent.acl import redact_unauthorized_doc_ids, user_can_access
 from cxsim_agent.schemas import DocumentChunk, InternalTrace, PublicResponse
 
 from .judge import JudgeClient
@@ -59,10 +59,17 @@ def citation_valid(
                 s.strip() for s in (ref.title, ref.version, ref.section, ref.location)
             )
             or not quote
-            or quote not in normalized(chunk.text)
         ):
             return False
+        if quote not in normalized(chunk.text):
+            docs = {c.meta.doc_id: c.meta for c in chunks.values()}.values()
+            redacted, _ = redact_unauthorized_doc_ids(chunk.text, case.user, docs)
+            if quote not in normalized(redacted):
+                return False
     return any(ref.doc_id in case.expected_doc_ids for ref in response.citations)
+
+
+citations_valid = citation_valid
 
 
 NUMBER = re.compile(
@@ -83,7 +90,7 @@ def numeric_ok(expected: list[ExpectedNumeric], answer: str) -> bool:
             suffix = "元"
         numbers.append((num, suffix))
     for target in expected:
-        unit = target.unit.lower().removeprefix("个")
+        unit = target.unit.lower().removeprefix("个").replace("自然日", "天")
         if not any(
             (not suffix or suffix == unit)
             and abs(value - Decimal(str(target.value)))

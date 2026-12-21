@@ -53,6 +53,8 @@ class AgentConfig(BaseModel):
 
 
 class ServiceConfig(BaseModel):
+    api_keys_json: str | None = Field(default=None, exclude=True, repr=False)
+    candidate_cases_jsonl: str | None = None
     data_dir: str = "data/runtime"
     audit_db_path: str | None = None
     audit_fallback_jsonl: str | None = None
@@ -99,6 +101,7 @@ class Settings(BaseSettings):
         self.judge_model_name = self.judge_model_name or self.llm_model_name
         if self.judge_base_url == self.llm_base_url:
             self.judge_api_key = self.judge_api_key or self.llm_api_key
+        self.service.candidate_cases_jsonl = self.service.candidate_cases_jsonl or f"{self.service.data_dir}/candidate_cases.jsonl"
         self.service.audit_db_path = self.service.audit_db_path or f"{self.service.data_dir}/audit.db"
         self.service.audit_fallback_jsonl = self.service.audit_fallback_jsonl or f"{self.service.data_dir}/audit_fallback.jsonl"
         self.service.checkpoint_db_path = self.service.checkpoint_db_path or f"{self.service.data_dir}/checkpoints.db"

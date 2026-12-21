@@ -3,7 +3,7 @@ import re
 import unicodedata
 from pathlib import Path
 from time import perf_counter
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -95,6 +95,29 @@ class AgentState(TypedDict, total=False):
     mount_calculator: bool
     mount_clarification: bool
     mount_multi_step: bool
+
+
+def classify_non_acl_rejection(
+    question: str, signals: dict[str, Any]
+) -> Literal["no_evidence", "low_confidence", "out_of_scope"]:
+    text = re.sub(r"\s+", "", question)
+    if re.search(
+        r"此刻|实时|(?:现在|当前|目前).*(?:温度|状态|数量|在制品|读数)|"
+        r"(?:帮我|请直接|替我|^请)(?:审批|放行|付款|停机|修改)|"
+        r"^(?:审批|放行|付款|停机|修改)(?!流程|制度|规定|标准|规则|条件|权限|政策|要求)", text
+    ):
+        return "out_of_scope"
+    if re.search(r"上次说的|老样子|那个标准|那个东西|照以前|按之前", text):
+        return "low_confidence"
+    if (
+        signals.get("probe_source") == "gate_rejected"
+        and signals.get("auth_max_cosine", 1) < 0.35
+        and signals.get("auth_max_coverage", 1) < 0.10
+        and len(text.rstrip("？?。")) <= 8
+        and not re.search(r"[A-Za-z0-9]|假|规范|制度|规定|标准|政策|办法|流程|规则|条件|权限|要求|补贴|津贴|报销", text)
+    ):
+        return "low_confidence"
+    return "no_evidence"
 
 
 def _trace(state: AgentState, name: str) -> list[str]:
@@ -932,6 +955,8 @@ def build_v2_graph(
             if probe_hit:
                 internal_reason = "acl_denied"
         signals["probe_source"] = source
+        if internal_reason != "acl_denied":
+            internal_reason = classify_non_acl_rejection(request.question, signals)
         status = (
             "blocked"
             if internal_reason == "acl_denied"
@@ -994,10 +1019,15 @@ def build_v2_graph(
             evidence_signals.setdefault("router_decision", "reject" if state.get("status") in ("rejected", "blocked") else state.get("routed_path", "v2"))
             evidence_signals["final_route"] = route
             evidence_signals.setdefault("tools_schema_attached", False)
-        if answer_text and store_docs:
-            answer_text, redacted_ids = redact_unauthorized_doc_ids(
+        if store_docs:
+            answer_text, removed = redact_unauthorized_doc_ids(
                 answer_text, request.user, store_docs
             )
+            redacted_ids = set(removed)
+            for index, citation in enumerate(citations):
+                quote, removed = redact_unauthorized_doc_ids(citation.quote, request.user, store_docs)
+                citations[index] = citation.model_copy(update={"quote": quote})
+                redacted_ids.update(removed)
             if redacted_ids:
                 evidence_signals["redacted_doc_ids_count"] = len(redacted_ids)
         response = PublicResponse(

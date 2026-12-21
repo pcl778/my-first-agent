@@ -5,6 +5,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..schemas import UserIdentity
 
 
+class ServiceQueryRequest(BaseModel, extra="forbid"):
+    question: str = Field(min_length=1)
+    thread_id: str = Field(default="default", min_length=1)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ResolveTicketRequest(BaseModel, extra="forbid"):
+    resolution_note: str = Field(min_length=1, max_length=2000)
+    export_candidate_case: bool = True
+    suggested_category: Literal[
+        "single_hop_code", "version_conflict", "multi_hop_calc", "clarification_multi_turn",
+        "acl_security", "refusal_out_of_scope",
+    ] = "refusal_out_of_scope"
+
+
 class TicketRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -18,20 +33,28 @@ class TicketRecord(BaseModel):
     user_query: str
     safe_summary: str
     created_at: str
+    idempotency_key: str | None = None
+    resolution_note: str | None = None
+    resolved_by: str | None = None
+    resolved_at: str | None = None
+    candidate_case_id: str | None = None
 
 
-class FeedbackRequest(BaseModel):
+class ServiceFeedbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_id: str = Field(min_length=1)
     ticket_id: str | None = None
-    user: UserIdentity
     resolved: bool
     rating: int = Field(ge=1, le=5)
     feedback_type: Literal[
         "accurate", "inaccurate", "missing_citation", "wrong_refusal", "slow", "other"
     ]
     comment: str = Field(default="", max_length=1000)
+
+
+class FeedbackRequest(ServiceFeedbackRequest):
+    user: UserIdentity
 
 
 class FeedbackResponse(BaseModel):
@@ -66,6 +89,9 @@ __all__ = [
     "FeedbackResponse",
     "FeedbackSummary",
     "HealthResponse",
+    "ResolveTicketRequest",
+    "ServiceFeedbackRequest",
+    "ServiceQueryRequest",
     "TicketRecord",
     "UserIdentity",
 ]
