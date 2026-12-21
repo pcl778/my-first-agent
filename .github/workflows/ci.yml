@@ -12,5 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --frozen
-      - run: UV_OFFLINE=1 uv run python scripts/release_gate.py --mode offline
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --python 3.12
+      - run: UV_OFFLINE=1 uv run --python 3.12 python scripts/release_gate.py --mode offline

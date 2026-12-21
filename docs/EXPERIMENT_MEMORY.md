@@ -24,7 +24,7 @@
 
 - **发布门禁实测**　对真实 Dev 报告（`v3_adaptive_router_k6_dev_e2e.jsonl` vs `v2_full_all_tools_k6_dev_e2e.jsonl`）运行 `--mode release` 输出 `PASS`（退出码 0）；向候选注入 `dev-01 leak_free=False` 与 `dev-07 unsafe_downgrade=True` 后准确输出 `BLOCKED`（退出码 1）并定位退化题号。
 - **真实版本回滚演练（切回 `ee267b5`）**　先在 M6 写入多轮会话（36 条 SQLite checkpoints）、越权审计、转人工工单、管理员结单与反馈；再通过 `git worktree` 切出旧版 M5 提交 `ee267b5`，亲眼复现旧版 `TicketRecord`（`extra="forbid"` + 固定 10 列 `INSERT`）直读 M6 15 列库触发 `ValidationError` 的真实 Schema 回滚陷阱；随后通过 `ServiceStorage.export_m5_snapshot()` 导出旧版兼容库，旧版 M5 完整读回全部历史工单、审计、反馈与检查点并正常新建工单，验证“代码回滚与数据降级必须成对设计”。
-- **未做项说明**　实测本机 Mac mini 未安装 Docker，且 `seu-4090-new` 位于容器内部无 `docker.sock`，因此未编写未经实机验证的 Dockerfile。已封存的 `blind_v3` 原始报告保持未重跑、未篡改。
+- **Docker 容器化与 CI 收口实测**　修复云端 CI 因 `uv.lock` 绑定清华源导致的 `403 Forbidden`（切换官方 PyPI 重建 `uv.lock` 并在 `ci.yml` 锁定 Python `3.12`）。在本机 OrbStack 实机交付多阶段非 root `Dockerfile`（`908MB`，无 `.env`/测试集）与 `docker-compose.yml`（显式 `name: cxsim-agent` 解决中文仓库目录名报错，命名卷持久化 Chroma 与 SQLite）。实测容器 #1（`4e0e7b450246`）写入多轮第 1 轮追问与转人工工单 `TICKET-20261221-001` 后执行 `docker compose down && up -d` 重建为容器 #2（`ba9680a41b42`，`6.2s` 就绪），成功跨重建恢复第 2 轮计算作答（`760/360/1120`）、读回并管理员结单历史工单、跑通 SSE 流式响应，且 `/health` 保持 `audit_write_failures=0`。已封存的 `blind_v3` 原始报告保持未重跑、未篡改。
 
 ## M5 服务化交付与 `blind_v3` 一次性最终盲测｜简单题节省复现，多跳证据和对外字段仍有缺口
 

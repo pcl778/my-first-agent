@@ -77,9 +77,17 @@ uv run cxsim serve --host 127.0.0.1 --port 8000
 
 # 方式二：直接用 uvicorn 启动
 uv run uvicorn cxsim_agent.service.app:app --host 127.0.0.1 --port 8000
+
+# 方式三：Docker Compose 一键容器化部署（默认映射到宿主机 8001 端口，可通过 CXSIM_PORT 覆盖）
+docker compose up -d --build
+docker compose ps
+# 销毁并重建容器（保留 cxsim_chroma 与 cxsim_runtime 命名卷中的向量库、会话检查点、工单与审计）
+docker compose down && docker compose up -d
+# 如需连同持久化数据卷一并清理
+docker compose down -v
 ```
 
-服务默认启用冻结的 V3 生产配置，本地持久化文件落盘在 `data/runtime/`（已加入 `.gitignore`）。
+服务默认启用冻结的 V3 生产配置：本地启动时持久化文件落盘在 `data/runtime/`（已加入 `.gitignore`）；Docker Compose 部署通过 `env_file: .env` 运行时注入密钥（镜像内不含 `.env` 与测试集，并以非 root 用户 `app` 运行），使用命名卷持久化 `/app/chroma_db` 与 `/app/data/runtime`，并内置 `/health` 健康检查。
 
 > **服务端可信身份鉴权（M6）**：除 `/health` 外，全部业务接口强制要求请求头 `X-API-Key`；客户端不得在请求体中伪造 `user`/`groups`（协议层 `extra="forbid"` 直接返回 422）。本地演示提供默认密钥（如 `cxsim-staff-key`、`cxsim-fab-key`、`cxsim-fae-key`、`cxsim-rd-key`、`cxsim-exec-key`、`cxsim-admin-key`）；生产部署请通过环境变量 `SERVICE__API_KEYS_JSON` 覆盖。
 
@@ -200,6 +208,9 @@ uv run python -m eval.runner \
 │   ├── pipelines/                     # v0_naive.py / v2_graph.py / v3_router.py
 │   ├── service/                       # M5/M6 FastAPI + SSE + 鉴权 + WAL 审计补偿 + 工单结单与快照
 │   └── cli.py                         # cxsim index / ask / serve
+├── Dockerfile                         # 多阶段非 root 生产镜像（uv + python:3.12-slim）
+├── docker-compose.yml                 # 一键编排（env_file 注入 + Chroma/SQLite 命名卷 + 健康检查）
+├── .dockerignore                      # 镜像构建忽略规则（排除 .env、测试与评估集）
 ├── scripts/
 │   └── release_gate.py                # M6 离线/发布自动化回归门禁
 ├── .github/workflows/ci.yml           # M6 GitHub Actions 零费用离线回归 CI

@@ -163,12 +163,13 @@ flowchart TD
 3. **人工工单结单与候选回归草稿回流**：
    - 管理员调用 `POST /api/v1/tickets/{ticket_id}/resolve` 原子更新工单为 `resolved` 并记录处置结论，同时导出脱敏候选草稿（`review_status="pending_human_review"`，自动脱敏文档号、邮箱与手机号）至 `candidate_cases.jsonl`，严格坚持人工审核入库、绝不自动篡改语料或路由。
 4. **自动化回归门禁与 GitHub Actions CI**：
-   - 新增 [release_gate.py](file:///Volumes/workplace/企业知识助手/scripts/release_gate.py) 与 [ci.yml](file:///Volumes/workplace/企业知识助手/.github/workflows/ci.yml)：日常 PR 执行 0-API 费用离线门禁（Ruff + 334 项单测）；发布前执行 `--mode release` 基线对比，硬检 `leak_free=100%`、`unsafe_downgrade=0%`、`acl_attribution=100%`、零重复追问、通过率与预算门槛。在真实 Dev 报告（`V3-Adaptive` vs `V2-Full`）上实测 `PASS`（退出码 0）。
+   - 新增 [release_gate.py](file:///Volumes/workplace/企业知识助手/scripts/release_gate.py) 与 [ci.yml](file:///Volumes/workplace/企业知识助手/.github/workflows/ci.yml)：`uv.lock` 统一锁定官方 PyPI 源，CI 固定 Python `3.12`，日常 PR 执行 0-API 费用离线门禁（Ruff + 334 项单测）；发布前执行 `--mode release` 基线对比，硬检 `leak_free=100%`、`unsafe_downgrade=0%`、`acl_attribution=100%`、零重复追问、通过率与预算门槛。在真实 Dev 报告（`V3-Adaptive` vs `V2-Full`）上实测 `PASS`（退出码 0）。
 5. **本地真实故障注入与版本回滚演练实录**：
    - **Step 1（稳定版落数据）**：M6 服务写入完整多轮会话（36 条 SQLite checkpoints）、越权审计、转人工工单 `TICKET-20261221-001`、管理员结单及用户反馈。
    - **Step 2（坏发布阻断）**：向候选报告注入 `dev-01 leak_free=False` 与 `dev-07 unsafe_downgrade=True`，执行 `release_gate.py --mode release` 实测返回退出码 **`1` (`BLOCKED`)** 并精准列出退化题号与失败项。
    - **Step 3（代码回滚 + 数据兼容恢复）**：通过 `git worktree` 切出真实旧版 M5 提交 `ee267b5`：
      - **真实复现 Schema 回滚陷阱**：旧版 M5 直接读取 M6 扩展后的 15 列 `audit.db` 时，因旧版 `TicketRecord` 启用 `extra="forbid"` 与固定 10 列 `INSERT`，真实触发 `ValidationError: 5 validation errors for TicketRecord`。
      - **通过降级快照无损恢复**：调用 M6 提供的 `ServiceStorage.export_m5_snapshot()` 导出旧版兼容库后，旧版 M5 代码树完整读回历史工单 `TICKET-20261221-001`、4 条审计、1 条反馈及 36 条多轮检查点，并正常新建回滚后工单 `TICKET-20261221-002`。
-6. **关于容器化（Docker）的客观说明**：
-   - 本机 Mac mini 未安装 Docker 运行时，`seu-4090-new` 经实测处于容器内部且未挂载宿主机 `docker.sock`（根分区使用率 98%）。遵循“绝不交付未经实机验证的空壳配置”原则，本期未提交未验证的 Dockerfile，待具备宿主机 Docker 环境时再做端到端容器实跑。
+6. **Docker 容器化部署与跨重建持久化实机演练（OrbStack）**：
+   - 交付多阶段 [Dockerfile](file:///Volumes/workplace/企业知识助手/Dockerfile)（`uv:python3.12-bookworm-slim` 构建 + `python:3.12-slim-bookworm` 非 root `uid=999(app)` 运行时，镜像体积 `908MB`，`.dockerignore` 严格排除 `.env`、`tests/`、`data/eval/` 等非运行文件）与 [docker-compose.yml](file:///Volumes/workplace/企业知识助手/docker-compose.yml)（显式声明 `name: cxsim-agent` 规避中文目录名推导报错，运行时经 `env_file: .env` 注入密钥，挂载命名卷 `cxsim_chroma` 与 `cxsim_runtime`，内置 `/health` 健康检查）。
+   - **实机销毁重建演练**：容器 #1（`4e0e7b450246`）`5.6s` 启动就绪（`corpus_docs=16`），实测缺密钥 401、伪造 `user` 422、V1 问答通过、V2 多轮追问第 1 轮返回 `need_clarification (['station_days'])`、转人工创建 `TICKET-20261221-001`；随后执行 `docker compose down && docker compose up -d --wait` 销毁旧容器并拉起新容器 #2（`ba9680a41b42`，`6.2s` 恢复 `healthy`），验证新容器成功从持久化 `checkpoints.db` 恢复多轮第 2 轮并正确算出 `760 / 360 / 1120` 元，从 `audit.db` 读回并管理员结单 `TICKET-20261221-001`（同步导出候选草稿），SSE 流式接口返回完整 `status → delta → final` 事件，全程 `audit_write_failures=0`。

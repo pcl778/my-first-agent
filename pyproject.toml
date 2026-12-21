@@ -31,7 +31,3 @@ pythonpath = ["."]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cxsim_agent"]
-
-[[tool.uv.index]]
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
-default = true
