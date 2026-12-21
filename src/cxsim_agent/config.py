@@ -52,6 +52,13 @@ class AgentConfig(BaseModel):
     checkpoint_db_path: str | None = None
 
 
+class ServiceConfig(BaseModel):
+    data_dir: str = "data/runtime"
+    audit_db_path: str | None = None
+    audit_fallback_jsonl: str | None = None
+    checkpoint_db_path: str | None = None
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -84,6 +91,7 @@ class Settings(BaseSettings):
     retrieval: RetrievalConfig = RetrievalConfig()
     generation: GenerationConfig = GenerationConfig()
     agent: AgentConfig = AgentConfig()
+    service: ServiceConfig = ServiceConfig()
 
     @model_validator(mode="after")
     def apply_judge_defaults(self) -> Self:
@@ -91,7 +99,27 @@ class Settings(BaseSettings):
         self.judge_model_name = self.judge_model_name or self.llm_model_name
         if self.judge_base_url == self.llm_base_url:
             self.judge_api_key = self.judge_api_key or self.llm_api_key
+        self.service.audit_db_path = self.service.audit_db_path or f"{self.service.data_dir}/audit.db"
+        self.service.audit_fallback_jsonl = self.service.audit_fallback_jsonl or f"{self.service.data_dir}/audit_fallback.jsonl"
+        self.service.checkpoint_db_path = self.service.checkpoint_db_path or f"{self.service.data_dir}/checkpoints.db"
         return self
 
     def safe_snapshot(self) -> dict:
         return self.model_dump(mode="json")
+
+
+def build_v3_service_settings(base: Settings) -> Settings:
+    settings = base.model_copy(deep=True)
+    settings.retrieval.acl_prefilter = True
+    settings.retrieval.use_bm25 = True
+    settings.retrieval.use_version_filter = True
+    settings.retrieval.top_k = 6
+    settings.retrieval.use_evidence_gate = True
+    settings.retrieval.use_acl_probe = True
+    settings.agent.use_multi_step = True
+    settings.agent.multi_step_mode = "citation_hop"
+    settings.agent.max_context_chunks = 10
+    settings.agent.use_calculator = True
+    settings.agent.use_clarification = True
+    settings.agent.checkpoint_db_path = settings.service.checkpoint_db_path
+    return settings

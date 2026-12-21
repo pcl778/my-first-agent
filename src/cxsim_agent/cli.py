@@ -49,7 +49,17 @@ def main() -> None:
     ask.add_argument("--max-calc-calls", type=int, default=2)
     ask.add_argument("--max-context-chunks", type=int, default=10)
     ask.add_argument("question")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+    if args.command == "serve":
+        import uvicorn
+
+        from .service.app import create_app
+
+        uvicorn.run(create_app(), host=args.host, port=args.port)
+        return
     if args.command == "ask" and args.top_k < 1:
         parser.error("--top-k 必须 >= 1")
     if args.command == "ask":

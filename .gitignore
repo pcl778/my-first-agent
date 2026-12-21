@@ -14,3 +14,6 @@ __pycache__/
 *.sqlite*
 chroma_db/
 data/index/
+data/runtime/
+*.db-wal
+*.db-shm
