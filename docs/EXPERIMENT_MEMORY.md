@@ -24,7 +24,10 @@
 
 - **发布门禁实测**　对真实 Dev 报告（`v3_adaptive_router_k6_dev_e2e.jsonl` vs `v2_full_all_tools_k6_dev_e2e.jsonl`）运行 `--mode release` 输出 `PASS`（退出码 0）；向候选注入 `dev-01 leak_free=False` 与 `dev-07 unsafe_downgrade=True` 后准确输出 `BLOCKED`（退出码 1）并定位退化题号。
 - **真实版本回滚演练（切回 `ee267b5`）**　先在 M6 写入多轮会话（36 条 SQLite checkpoints）、越权审计、转人工工单、管理员结单与反馈；再通过 `git worktree` 切出旧版 M5 提交 `ee267b5`，亲眼复现旧版 `TicketRecord`（`extra="forbid"` + 固定 10 列 `INSERT`）直读 M6 15 列库触发 `ValidationError` 的真实 Schema 回滚陷阱；随后通过 `ServiceStorage.export_m5_snapshot()` 导出旧版兼容库，旧版 M5 完整读回全部历史工单、审计、反馈与检查点并正常新建工单，验证“代码回滚与数据降级必须成对设计”。
-- **Docker 容器化与 CI 收口实测**　修复云端 CI 因 `uv.lock` 绑定清华源导致的 `403 Forbidden`（切换官方 PyPI 重建 `uv.lock` 并在 `ci.yml` 锁定 Python `3.12`）。在本机 OrbStack 实机交付多阶段非 root `Dockerfile`（`908MB`，无 `.env`/测试集）与 `docker-compose.yml`（显式 `name: cxsim-agent` 解决中文仓库目录名报错，命名卷持久化 Chroma 与 SQLite）。实测容器 #1（`4e0e7b450246`）写入多轮第 1 轮追问与转人工工单 `TICKET-20261221-001` 后执行 `docker compose down && up -d` 重建为容器 #2（`ba9680a41b42`，`6.2s` 就绪），成功跨重建恢复第 2 轮计算作答（`760/360/1120`）、读回并管理员结单历史工单、跑通 SSE 流式响应，且 `/health` 保持 `audit_write_failures=0`。已封存的 `blind_v3` 原始报告保持未重跑、未篡改。
+- **Docker 容器化与 CI 收口实测**　修复云端 CI 因 `uv.lock` 绑定清华源导致的 `403 Forbidden`（切换官方 PyPI 重建 `uv.lock` 并在 `ci.yml` 锁定 Python `3.12`）。在本机 OrbStack 实机交付多阶段非 root `Dockerfile`（`908MB`，无 `.env`/测试集）与 `docker-compose.yml`（显式 `name: cxsim-agent` 解决中文仓库目录名报错，命名卷持久化 Chroma 与 SQLite）。实测容器 #1（`4e0e7b450246`）写入多轮第 1 轮追问与转人工工单 `TICKET-20261221-001` 后执行 `docker compose down && docker compose up -d --wait` 重建为容器 #2（`ba9680a41b42`，`6.2s` 就绪），成功跨重建恢复第 2 轮计算作答（`760/360/1120`）、读回并管理员结单历史工单、跑通 SSE 流式响应，且 `/health` 保持 `audit_write_failures=0`。已封存的 `blind_v3` 原始报告保持未重跑、未篡改。
+- **云端复核（2026-12-21）**　[GitHub Actions 50772484796](https://github.com/pcl778/my-first-agent/actions/runs/50772484796) 对 `cf27499` 执行离线门禁，Ruff 与 334 项测试全过。`d528f6a` 修复依赖源问题，`cf27499` 将非法参数和空评测集校验移到加载配置之前。保持一套无本地 `.env` 的干净测试环境，可以及时发现开发机隐藏的依赖。
+- **验收边界**　CI 自动执行 `--mode offline`，`--mode release` 另行比较已有报告。此次未自动部署、未重新调用在线模型评测。保留命名卷的同版本容器重建验证了会话续接和工单持久化，旧版兼容性由前面的 M5 回滚演练验证。演练结束时执行 `down -v` 已删除演练卷，不能据此推断卷丢失后能恢复。
+- **交付取舍**　学习项目具备封版条件。管理员结单后导出待审核草稿，后续可选取一条人工核准的样例加入回归集，验证它能拦截一次退化。共享部署前应更换演示密钥并限制端口暴露，单机演示可显式绑定 `127.0.0.1`。
 
 ## M5 服务化交付与 `blind_v3` 一次性最终盲测｜简单题节省复现，多跳证据和对外字段仍有缺口
 
