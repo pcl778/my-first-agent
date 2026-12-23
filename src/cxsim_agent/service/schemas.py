@@ -84,7 +84,31 @@ class HealthResponse(BaseModel):
     audit_write_failures: int
 
 
+class AuditTraceRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    created_at: str
+    tenant_id: str
+    user_id: str
+    thread_id: str
+    status: str
+    route_taken: str
+    internal_reason: str
+    mounted_tools: list[str]
+    node_trace: list[str]
+    tool_calls: list[dict]
+    token_usage: dict[str, int]
+    latency_ms: dict[str, float | int]
+    llm_calls: int = 0
+    steps: int = 0
+    clarification_turns: int = 0
+    evidence_signals: dict[str, float | bool | str | None] = Field(default_factory=dict)
+    retrieved_chunks: list[dict] = Field(default_factory=list)
+
+
 __all__ = [
+    "AuditTraceRecord",
     "FeedbackRequest",
     "FeedbackResponse",
     "FeedbackSummary",

@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from ..clients import OpenAICompatLLMClient, SiliconFlowEmbeddingClient
 from ..config import ServiceConfig, Settings, build_v3_service_settings
@@ -15,6 +16,7 @@ from ..retrieval.vector_store import VectorStore
 from ..schemas import PublicResponse, QueryRequest
 from .auth import AuthPrincipal, AuthRegistry
 from .schemas import (
+    AuditTraceRecord,
     FeedbackRequest,
     FeedbackResponse,
     FeedbackSummary,
@@ -27,6 +29,7 @@ from .schemas import (
 from .storage import ServiceStorage
 
 SAFE_ERROR = "服务暂时不可用，请稍后重试"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def _event(name: str, data: dict) -> str:
@@ -80,6 +83,15 @@ def create_app(*, pipeline=None, docs=None, settings=None, storage=None, auth_re
                 state["storage"].close()
 
     app = FastAPI(title="CXSim Enterprise Knowledge Assistant", lifespan=lifespan)
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        index_file = STATIC_DIR / "index.html"
+        if not index_file.is_file():
+            raise HTTPException(404, "前端资源未就绪")
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
     @app.get("/health", response_model=HealthResponse)
     def health():
@@ -141,6 +153,7 @@ def create_app(*, pipeline=None, docs=None, settings=None, storage=None, auth_re
             yield _event("status", {"stage": "retrieving", "message": "检索中"})
             response = None
             trace = None
+            audit_recorded = False
             try:
                 response, trace = await run_in_threadpool(execute, request, principal)
                 stage = {
@@ -150,11 +163,18 @@ def create_app(*, pipeline=None, docs=None, settings=None, storage=None, auth_re
                 yield _event("status", {"stage": stage[0], "message": stage[1]})
                 for start in range(0, len(response.answer_text), 32):
                     yield _event("delta", {"text": response.answer_text[start:start + 32]})
+                await run_in_threadpool(
+                    state["storage"].record_audit_safe,
+                    trace,
+                    status=response.status,
+                    thread_id=request.thread_id,
+                )
+                audit_recorded = True
                 yield _event("final", response.model_dump(mode="json"))
             except Exception:  # noqa: BLE001
                 yield _event("error", {"message": SAFE_ERROR})
             finally:
-                if trace is not None and response is not None:
+                if not audit_recorded and trace is not None and response is not None:
                     await run_in_threadpool(
                         state["storage"].record_audit_safe,
                         trace,
@@ -203,6 +223,23 @@ def create_app(*, pipeline=None, docs=None, settings=None, storage=None, auth_re
         ) is None:
             raise HTTPException(404, "工单不存在")
         return state["storage"].record_feedback(FeedbackRequest(user=principal.user, **payload.model_dump()))
+
+    @app.get("/api/v1/admin/traces", response_model=list[AuditTraceRecord])
+    def admin_traces(
+        principal: Administrator,
+        limit: int = Query(default=20, ge=1, le=100),
+        thread_id: str | None = None,
+    ):
+        return state["storage"].list_audit_traces(
+            tenant_id=principal.user.tenant_id, limit=limit, thread_id=thread_id
+        )
+
+    @app.get("/api/v1/admin/traces/{request_id}", response_model=AuditTraceRecord)
+    def admin_trace_detail(request_id: str, principal: Administrator):
+        result = state["storage"].get_audit_trace(request_id, tenant_id=principal.user.tenant_id)
+        if result is None:
+            raise HTTPException(404, "审计轨迹不存在")
+        return result
 
     @app.get("/api/v1/feedback/summary", response_model=FeedbackSummary)
     def feedback_summary(principal: Administrator):

@@ -21,7 +21,7 @@
 | **V3-Adaptive** (Blind 24) | 冻结 V3 算法一次性盲测（零调参） | **17/24 (70.8%)** | **100.0%** | **100.0%** | **22/24 / 0%** | **4,042 (-12.8%)** | **5,706 (-23.0%)** |
 
 - **简单单跳分桶（`expected_route=v1`）省幅**：Dev 降低 **-52.9% Prompt / -50.0% 总 Token / -31.1% 延迟**；独立盲测 `blind_v3` 降低 **-53.6% Prompt / -52.1% 总 Token**，且 `v1` 路径工具 Schema 附带率严格为 **0%**。
-- **离线防作弊测试覆盖**：**334/334** 项离线单元测试全部通过（含 ACL Fail-closed、版本链、计算器安全/精度、SQLite 跨重启/降权/防漂移、V3 路由单调性、M5 FastAPI/SSE 防泄密与审计补偿、M6 服务端可信鉴权/引文脱敏/四类拒答/故障幂等/结单回流/回归门禁）。
+- **离线防作弊测试覆盖**：**337/337** 项离线单元测试全部通过（含 ACL Fail-closed、版本链、计算器安全/精度、SQLite 跨重启/降权/防漂移、V3 路由单调性、M5 FastAPI/SSE 防泄密与审计补偿、M6 服务端可信鉴权/引文脱敏/四类拒答/故障幂等/结单回流/回归门禁、Web 演示控制台静态托管与管理员只读审计接口 RBAC/租户隔离）。
 
 ---
 
@@ -69,16 +69,16 @@ uv run cxsim ask \
   "PM-03 到了维护周期，计划单应填多少自然日、领料单该写哪个 BK 码？"
 ```
 
-### 5. 启动 FastAPI + SSE 生产服务（M5 + M6 安全鉴权与工单闭环）
+### 5. 启动面试演示前端与 FastAPI + SSE 生产服务
 
 ```bash
-# 方式一：通过内置 CLI 启动
+# 方式一：通过内置 CLI 启动（启动后浏览器打开 http://127.0.0.1:8000）
 uv run cxsim serve --host 127.0.0.1 --port 8000
 
 # 方式二：直接用 uvicorn 启动
 uv run uvicorn cxsim_agent.service.app:app --host 127.0.0.1 --port 8000
 
-# 方式三：Docker Compose 一键容器化部署（默认映射到宿主机 8001 端口，可通过 CXSIM_PORT 覆盖）
+# 方式三：Docker Compose 一键容器化部署（启动后浏览器打开 http://127.0.0.1:8001，可通过 CXSIM_PORT 覆盖）
 docker compose up -d --build
 docker compose ps
 # 销毁并重建容器（保留 cxsim_chroma 与 cxsim_runtime 命名卷中的向量库、会话检查点、工单与审计）
@@ -87,7 +87,8 @@ docker compose down && docker compose up -d
 docker compose down -v
 ```
 
-服务默认启用冻结的 V3 生产配置：本地启动时持久化文件落盘在 `data/runtime/`（已加入 `.gitignore`）；Docker Compose 部署通过 `env_file: .env` 运行时注入密钥（镜像内不含 `.env` 与测试集，并以非 root 用户 `app` 运行），使用命名卷持久化 `/app/chroma_db` 与 `/app/data/runtime`，并内置 `/health` 健康检查。
+- **内置面试演示控制台（`GET /`）**：零 Node 依赖、零外部 CDN，直接由 FastAPI 静态托管。采用「左用户脱敏对话（SSE 阶段流 + `[n]` 引用溯源 + 反馈条 + 5 套一键面试剧本）× 右管理员工程透视（实时只读 `/api/v1/admin/traces` 查看 V3 路由、LangGraph 节点流、Decimal 计算明细与四类拒答归因 + HITL 管理员结单台 + 消融与盲测看板）」双栏对照架构。
+- 服务默认启用冻结的 V3 生产配置：本地启动时持久化文件落盘在 `data/runtime/`（已加入 `.gitignore`）；Docker Compose 部署通过 `env_file: .env` 运行时注入密钥（镜像内不含 `.env` 与测试集，并以非 root 用户 `app` 运行），使用命名卷持久化 `/app/chroma_db` 与 `/app/data/runtime`，并内置 `/health` 健康检查。
 
 > **服务端可信身份鉴权（M6）**：除 `/health` 外，全部业务接口强制要求请求头 `X-API-Key`；客户端不得在请求体中伪造 `user`/`groups`（协议层 `extra="forbid"` 直接返回 422）。本地演示提供默认密钥（如 `cxsim-staff-key`、`cxsim-fab-key`、`cxsim-fae-key`、`cxsim-rd-key`、`cxsim-exec-key`、`cxsim-admin-key`）；生产部署请通过环境变量 `SERVICE__API_KEYS_JSON` 覆盖。
 
@@ -206,7 +207,7 @@ uv run python -m eval.runner \
 │   ├── generation/                    # V1.7 结构化引用生成与本地校验（可选开关）
 │   ├── tools/                         # AST 白名单 Decimal 计算器、追问/转人工状态协议
 │   ├── pipelines/                     # v0_naive.py / v2_graph.py / v3_router.py
-│   ├── service/                       # M5/M6 FastAPI + SSE + 鉴权 + WAL 审计补偿 + 工单结单与快照
+│   ├── service/                       # M5/M6 FastAPI + SSE + 鉴权 + WAL 审计/只读查询 + 工单结单 + Web 控制台 (static/)
 │   └── cli.py                         # cxsim index / ask / serve
 ├── Dockerfile                         # 多阶段非 root 生产镜像（uv + python:3.12-slim）
 ├── docker-compose.yml                 # 一键编排（env_file 注入 + Chroma/SQLite 命名卷 + 健康检查）

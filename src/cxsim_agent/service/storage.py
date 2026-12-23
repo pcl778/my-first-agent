@@ -10,7 +10,13 @@ from uuid import uuid4
 
 from ..acl import redact_unauthorized_doc_ids
 from ..schemas import DocumentMeta, InternalTrace, PublicResponse, QueryRequest
-from .schemas import FeedbackRequest, FeedbackResponse, FeedbackSummary, TicketRecord
+from .schemas import (
+    AuditTraceRecord,
+    FeedbackRequest,
+    FeedbackResponse,
+    FeedbackSummary,
+    TicketRecord,
+)
 
 logger = logging.getLogger(__name__)
 _TICKET_COLUMNS = ("idempotency_key", "resolution_note", "resolved_by", "resolved_at", "candidate_case_id")
@@ -123,6 +129,52 @@ class ServiceStorage:
                     status, _json(payload),
                 ),
             )
+
+    @staticmethod
+    def _audit_trace(row: sqlite3.Row) -> AuditTraceRecord:
+        raw_trace = json.loads(row["trace_json"]) if row["trace_json"] else {}
+        return AuditTraceRecord(
+            request_id=row["request_id"],
+            created_at=row["created_at"],
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            thread_id=row["thread_id"],
+            status=row["status"],
+            route_taken=row["route_taken"],
+            internal_reason=row["internal_reason"],
+            mounted_tools=json.loads(row["mounted_tools"]) if row["mounted_tools"] else [],
+            node_trace=json.loads(row["node_trace_json"]) if row["node_trace_json"] else [],
+            tool_calls=json.loads(row["tool_calls_json"]) if row["tool_calls_json"] else [],
+            token_usage=json.loads(row["token_usage_json"]) if row["token_usage_json"] else {},
+            latency_ms=json.loads(row["latency_ms_json"]) if row["latency_ms_json"] else {},
+            llm_calls=int(raw_trace.get("llm_calls", 0)),
+            steps=int(raw_trace.get("steps", 0)),
+            clarification_turns=int(raw_trace.get("clarification_turns", 0)),
+            evidence_signals=dict(raw_trace.get("evidence_signals") or {}),
+            retrieved_chunks=list(raw_trace.get("retrieved_chunks") or []),
+        )
+
+    def list_audit_traces(
+        self, *, tenant_id: str, limit: int = 20, thread_id: str | None = None
+    ) -> list[AuditTraceRecord]:
+        query = "SELECT * FROM audit_traces WHERE tenant_id = ?"
+        args: list[object] = [tenant_id]
+        if thread_id is not None:
+            query += " AND thread_id = ?"
+            args.append(thread_id)
+        query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            rows = self.connection.execute(query, args).fetchall()
+        return [self._audit_trace(row) for row in rows]
+
+    def get_audit_trace(self, request_id: str, *, tenant_id: str) -> AuditTraceRecord | None:
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT * FROM audit_traces WHERE request_id = ? AND tenant_id = ?",
+                (request_id, tenant_id),
+            ).fetchone()
+        return self._audit_trace(row) if row else None
 
     def record_audit_safe(self, trace: InternalTrace, *, status: str, thread_id: str) -> bool:
         try:

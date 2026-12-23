@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>鑫存半导体 · 企业知识与业务决策助手（CXSim V3 Console）</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231d4ed8' stroke-width='2'%3E%3Crect x='4' y='4' width='16' height='16' rx='3.5'/%3E%3Crect x='8.5' y='8.5' width='7' height='7' rx='1' fill='%23dbeafe'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Control Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <rect x="4" y="4" width="16" height="16" rx="3.5" stroke="currentColor" stroke-width="1.8"/>
+            <rect x="8.2" y="8.2" width="7.6" height="7.6" rx="1.2" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M9 1.8V4M15 1.8V4M9 20V22.2M15 20V22.2M1.8 9H4M1.8 15H4M20 9H22.2M20 15H22.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>鑫存半导体 · 企业知识助手</h1>
+            <span class="pill pill-brand">V3 Adaptive Router</span>
+          </div>
+          <p class="brand-sub">CXSim Enterprise Agent · Fail-Closed ACL · Light LangGraph · SQLite WAL</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="health-pill" class="health-pill health-loading" title="点击刷新 /health">
+          <span class="health-dot"></span>
+          <span id="health-text">检测服务中…</span>
+        </div>
+
+        <div class="control-block">
+          <label class="control-label" for="role-select">调用身份 (X-API-Key)</label>
+          <div class="role-row">
+            <select id="role-select" class="select-input">
+              <option value="staff">普通员工 · staff</option>
+              <option value="fab">工艺工程师 · fab_eng</option>
+              <option value="fae">客户质量 · fae_sales</option>
+              <option value="rd">核心研发 · rd_core</option>
+              <option value="exec">公司高管 · exec</option>
+              <option value="admin">系统管理员 · admin</option>
+              <option value="custom">自定义 API Key…</option>
+            </select>
+            <input
+              id="custom-key-input"
+              class="text-input custom-key hidden"
+              type="password"
+              placeholder="输入 X-API-Key"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+
+        <div class="control-block">
+          <span class="control-label">多轮会话 Thread</span>
+          <div class="thread-row">
+            <code id="thread-id-badge" class="thread-code">demo-session</code>
+            <button id="new-thread-btn" type="button" class="btn btn-subtle btn-xs" title="开启新的 SQLite Checkpoint 会话">新建会话</button>
+          </div>
+        </div>
+
+        <div class="control-block admin-toggle-block">
+          <label class="toggle-wrap" title="开启后右侧面板使用管理员密钥读取只读 /api/v1/admin/traces 与工单结单">
+            <input id="admin-mode-toggle" type="checkbox" checked />
+            <span class="toggle-slider"></span>
+            <span class="toggle-text">管理员工程透视</span>
+          </label>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left Pane: User View -->
+      <section class="pane pane-chat" aria-label="用户对话视角">
+        <div class="pane-header">
+          <div class="pane-title-wrap">
+            <h2>用户视角 · 脱敏对外响应</h2>
+            <span class="contract-chip" title="对外仅返回严格 5 字段 PublicResponse，服务端按 X-API-Key 反查身份，绝不信任客户端传参">
+              PublicResponse 严格隔离 · 仅传 X-API-Key
+            </span>
+          </div>
+          <div class="pane-actions">
+            <button id="clear-chat-btn" type="button" class="btn btn-ghost btn-xs">清空画布</button>
+          </div>
+        </div>
+
+        <!-- One-Click Interview Demo Scenarios -->
+        <div class="scenario-bar" aria-label="一键面试演示剧本">
+          <div class="scenario-label">面试演示剧本</div>
+          <div id="scenario-list" class="scenario-chips"></div>
+        </div>
+
+        <!-- Messages Timeline -->
+        <div id="chat-messages" class="chat-messages">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-head">
+              <h3>左右分屏对照：对外安全脱敏 × 对内可观测审计</h3>
+              <p>
+                左侧严格模拟业务员工通过 <code>POST /api/v1/query/stream</code> 获取脱敏结果（绝不暴露受限文档存在性或内部提示词）；
+                右侧在管理员鉴权下实时拉取 <code>audit.db</code>，完整呈现 V3 路由决策、Decimal 精确计算、四类拒答归因与 HITL 工单闭环。
+              </p>
+            </div>
+            <div id="empty-scenario-grid" class="empty-scenario-grid"></div>
+            <div class="disclaimer-line">
+              虚构教学数据（鑫存半导体 16 篇制度 / 49 切片）· 系统严格只读，不声称已执行放行、停机、审批或付款。
+            </div>
+          </div>
+        </div>
+
+        <!-- Composer -->
+        <form id="chat-form" class="composer">
+          <div class="composer-box">
+            <textarea
+              id="question-input"
+              rows="2"
+              placeholder="输入业务制度或决策问题（Enter 发送，Shift+Enter 换行），或点击上方一键演示剧本…"
+            ></textarea>
+            <div class="composer-footer">
+              <div class="composer-meta">
+                <span id="composer-role-hint" class="composer-hint">当前身份：普通员工 (staff) · 仅可见公开制度</span>
+                <label class="idem-wrap" title="可选：指定幂等键验证重复提交只创建 1 张工单">
+                  <span>幂等键</span>
+                  <input id="idempotency-input" type="text" placeholder="可选" maxlength="64" />
+                </label>
+              </div>
+              <button id="send-btn" type="submit" class="btn btn-primary">
+                <span id="send-btn-label">发送 (SSE)</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Right Pane: Engineering & Admin Inspector -->
+      <aside class="pane pane-inspector" aria-label="工程与管理员透视台">
+        <div class="inspector-tabs" role="tablist">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="trace">
+            Trace 透视
+            <span id="trace-tab-badge" class="tab-badge hidden">0</span>
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="tickets">
+            工单与反馈
+            <span id="tickets-tab-badge" class="tab-badge hidden">0</span>
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+            消融与盲测
+          </button>
+        </div>
+
+        <!-- Tab 1: Admin Trace Inspector -->
+        <div id="tab-trace" class="tab-panel active" role="tabpanel">
+          <div id="trace-content" class="inspector-scroll"></div>
+        </div>
+
+        <!-- Tab 2: HITL Tickets & Feedback -->
+        <div id="tab-tickets" class="tab-panel" role="tabpanel">
+          <div class="subbar">
+            <div class="segmented" role="group" aria-label="工单视图切换">
+              <button id="tickets-scope-admin" type="button" class="seg-btn active">租户工单 (管理员)</button>
+              <button id="tickets-scope-mine" type="button" class="seg-btn">我的工单 (当前身份)</button>
+            </div>
+            <button id="refresh-tickets-btn" type="button" class="btn btn-subtle btn-xs">刷新</button>
+          </div>
+          <div id="tickets-content" class="inspector-scroll"></div>
+        </div>
+
+        <!-- Tab 3: Ablation & Blind Test Benchmarks -->
+        <div id="tab-benchmarks" class="tab-panel" role="tabpanel">
+          <div id="benchmarks-content" class="inspector-scroll"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
